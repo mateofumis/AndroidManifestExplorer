@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Issue #4: several authorities, and a provider without authorities. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.auth">
+    <application>
+        <provider android:name=".MultiProvider" android:exported="true"
+            android:authorities="com.example.a; com.example.b" />
+        <provider android:name=".NoAuth" android:exported="true" />
+        <activity android:name=".Main" android:exported="true" />
+    </application>
+</manifest>

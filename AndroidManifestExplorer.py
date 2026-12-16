@@ -319,6 +319,16 @@ def _dangerous_permissions(root):
     return found
 
 
+def _provider_commands(authority, package_name):
+    cmd = COMPONENTS['provider']['cmd']
+    return {
+        "authority":   authority,
+        "adb_command": f"adb shell {cmd} content://{authority}/",
+        "sqli_test":   f"adb shell {cmd} content://{authority}/ --where \"1=1\"",
+        "lfi_test":    f"adb shell content read --uri content://{authority}/../../../../../../data/data/{package_name}/databases/",
+    }
+
+
 def _provider_entry(node, full_name, permission, permission_source, package_name):
     authority = get_attr(node, 'authorities')
     # A provider's read and write permissions fall back to its android:permission,
@@ -343,14 +353,13 @@ def _provider_entry(node, full_name, permission, permission_source, package_name
         "writePermission": write_permission,
         "grantUriPermissions": grant_uri,
     }
-    if authority:
-        auth_clean = authority.split(';')[0]
-        cmd = COMPONENTS['provider']['cmd']
-        entry["adb_command"] = f"adb shell {cmd} content://{auth_clean}/"
-        entry["sqli_test"]   = f"adb shell {cmd} content://{auth_clean}/ --where \"1=1\""
-        entry["lfi_test"]    = f"adb shell content read --uri content://{auth_clean}/../../../../../../data/data/{package_name}/databases/"
-    else:
-        entry["_hidden_from_json"] = True
+    authorities = [a.strip() for a in (authority or '').split(';') if a.strip()]
+    commands = [_provider_commands(a, package_name) for a in authorities]
+    entry["authorities"] = authorities
+    if commands:
+        # The first authority's commands stay at the top level for existing JSON consumers.
+        entry.update({k: v for k, v in commands[0].items() if k != "authority"})
+    entry["commands"] = commands
     if path_perms:
         entry["path_permissions"] = path_perms
     return entry
@@ -460,7 +469,7 @@ def to_json(result):
         if isinstance(value, dict):
             return {k: clean(v) for k, v in value.items() if not k.startswith('_')}
         if isinstance(value, list):
-            return [clean(v) for v in value if not (isinstance(v, dict) and v.get('_hidden_from_json'))]
+            return [clean(v) for v in value]
         return value
     return clean(result)
 
@@ -593,12 +602,19 @@ def _component_panel(entry):
         if path_perms:
             lines.append(f"  path-permission      : {len(path_perms)} element(s)  ", style="dim")
             lines.append("Review for permission bypass.\n", style="yellow")
-        if entry.get("adb_command"):
+        commands = entry.get("commands") or []
+        if not commands:
+            lines.append("  Authorities : ", style="dim")
+            lines.append("none declared (no content URI to test)\n", style="yellow")
+        for cmds in commands:
             lines.append("\n")
-            lines.append("  $ " + entry["adb_command"] + "\n", style="dim cyan")
-            lines.append("  $ " + entry["sqli_test"] + "  ", style="dim cyan")
+            if len(commands) > 1:
+                lines.append("  Authority   : ", style="dim")
+                lines.append(cmds["authority"] + "\n", style="yellow")
+            lines.append("  $ " + cmds["adb_command"] + "\n", style="dim cyan")
+            lines.append("  $ " + cmds["sqli_test"] + "  ", style="dim cyan")
             lines.append("[SQLi test]\n", style="dim yellow")
-            lines.append("  $ " + entry["lfi_test"] + "  ", style="dim cyan")
+            lines.append("  $ " + cmds["lfi_test"] + "  ", style="dim cyan")
             lines.append("[LFI test]\n", style="dim yellow")
     else:
         lines.append("\n")
