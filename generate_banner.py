@@ -4,9 +4,8 @@ import AndroidManifestExplorer as ame
 from rich.console import Console
 
 recording_console = Console(record=True, highlight=False)
-ame.console = recording_console
 
-ame.analyze_manifest("sample/AndroidManifest.xml")
+ame.analyze_manifest("sample/AndroidManifest.xml", console=recording_console)
 
 recording_console.save_svg("banner.svg", title="AndroidManifestExplorer")
 print("Saved banner.svg")

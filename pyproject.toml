@@ -1,0 +1,42 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "AndroidManifestExplorer"
+dynamic = ["version"]
+description = "A professional tool to automate attack surface detection in Android applications by parsing Manifest files."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "Mateo Fumis", email = "mateofumis@mfumis.com" }]
+requires-python = ">=3.9"
+dependencies = ["rich>=13"]
+keywords = ["android", "security", "pentesting", "manifest", "mobile"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Topic :: Security",
+    "Intended Audience :: Information Technology",
+    "Environment :: Console",
+]
+
+[project.optional-dependencies]
+test = ["pytest>=7"]
+
+[project.urls]
+Homepage = "https://github.com/mateofumis/AndroidManifestExplorer"
+Issues = "https://github.com/mateofumis/AndroidManifestExplorer/issues"
+
+[project.scripts]
+AndroidManifestExplorer = "AndroidManifestExplorer:main"
+
+[tool.setuptools]
+py-modules = ["AndroidManifestExplorer"]
+
+[tool.setuptools.dynamic]
+version = { attr = "AndroidManifestExplorer.__version__" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Issue #3: no <uses-sdk> and no apktool.yml, so the provider default is unknown. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.nosdk">
+    <application>
+        <provider android:name=".MaybeExported" android:authorities="com.example.maybe" />
+        <receiver android:name=".Implicit">
+            <intent-filter><action android:name="com.example.PING" /></intent-filter>
+        </receiver>
+    </application>
+</manifest>

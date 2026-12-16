@@ -1,5 +1,10 @@
 {
   "package": "com.manifestexploitable.app",
+  "sdk": {
+    "minSdkVersion": 21,
+    "targetSdkVersion": 30,
+    "source": "uses-sdk"
+  },
   "app_flags": {
     "sharedUserId": "com.manifestexploitable.shared",
     "debuggable": "true",
@@ -16,11 +21,15 @@
     "android.permission.READ_CONTACTS",
     "android.permission.WRITE_EXTERNAL_STORAGE"
   ],
+  "special_permissions": [],
+  "permission_max_sdk": {},
   "attack_surface": [
     {
       "type": "activity",
       "name": "com.manifestexploitable.app.MainActivity",
+      "exported_reason": "intent-filter",
       "permission": null,
+      "permission_source": null,
       "intent_filters": [
         {
           "actions": [
@@ -36,14 +45,18 @@
     {
       "type": "activity",
       "name": "com.manifestexploitable.app.TransferActivity",
+      "exported_reason": "explicit",
       "permission": null,
+      "permission_source": null,
       "intent_filters": [],
       "adb_command": "adb shell am start -n com.manifestexploitable.app/com.manifestexploitable.app.TransferActivity"
     },
     {
       "type": "activity",
       "name": "com.manifestexploitable.app.DeepLinkActivity",
+      "exported_reason": "explicit",
       "permission": null,
+      "permission_source": null,
       "intent_filters": [
         {
           "actions": [
@@ -68,27 +81,35 @@
       "deep_links": [
         {
           "uri": "manifestexploitable://open/transfer",
+          "test_uri": "manifestexploitable://open/transfer",
           "action": "android.intent.action.VIEW",
-          "attack_command": "adb shell am start -W -a android.intent.action.VIEW -d 'manifestexploitable://open/transfer' com.manifestexploitable.app"
+          "has_default_category": true,
+          "attack_command": "adb shell \"am start -W -a android.intent.action.VIEW -d 'manifestexploitable://open/transfer' com.manifestexploitable.app\""
         },
         {
           "uri": "https://manifestexploitable.com/account/.*",
+          "test_uri": "https://manifestexploitable.com/account/test",
           "action": "android.intent.action.VIEW",
-          "attack_command": "adb shell am start -W -a android.intent.action.VIEW -d 'https://manifestexploitable.com/account/' com.manifestexploitable.app"
+          "has_default_category": true,
+          "attack_command": "adb shell \"am start -W -a android.intent.action.VIEW -d 'https://manifestexploitable.com/account/test' com.manifestexploitable.app\""
         }
       ]
     },
     {
       "type": "activity",
       "name": "com.manifestexploitable.app.AdminPanelActivity",
+      "exported_reason": "explicit",
       "permission": "com.manifestexploitable.app.ACCESS_ACCOUNTS",
+      "permission_source": "component",
       "intent_filters": [],
       "adb_command": "adb shell am start -n com.manifestexploitable.app/com.manifestexploitable.app.AdminPanelActivity"
     },
     {
       "type": "receiver",
       "name": "com.manifestexploitable.app.SmsInterceptReceiver",
+      "exported_reason": "intent-filter",
       "permission": null,
+      "permission_source": null,
       "intent_filters": [
         {
           "actions": [
@@ -101,14 +122,18 @@
     {
       "type": "receiver",
       "name": "com.manifestexploitable.app.AdminCommandReceiver",
+      "exported_reason": "explicit",
       "permission": null,
+      "permission_source": null,
       "intent_filters": [],
       "adb_command": "adb shell am broadcast -n com.manifestexploitable.app/com.manifestexploitable.app.AdminCommandReceiver"
     },
     {
       "type": "service",
       "name": "com.manifestexploitable.app.DataSyncService",
+      "exported_reason": "intent-filter",
       "permission": null,
+      "permission_source": null,
       "intent_filters": [
         {
           "actions": [
@@ -121,18 +146,35 @@
     {
       "type": "service",
       "name": "com.manifestexploitable.app.RemoteControlService",
+      "exported_reason": "explicit",
       "permission": "com.manifestexploitable.app.VIEW_TRANSACTIONS",
+      "permission_source": "component",
       "intent_filters": [],
       "adb_command": "adb shell am startservice -n com.manifestexploitable.app/com.manifestexploitable.app.RemoteControlService"
     },
     {
       "type": "provider",
       "name": "com.manifestexploitable.app.AccountsProvider",
+      "exported_reason": "explicit",
       "permission": null,
+      "permission_source": null,
+      "readPermission": null,
+      "writePermission": null,
       "grantUriPermissions": "true",
+      "authorities": [
+        "com.manifestexploitable.app.accounts"
+      ],
       "adb_command": "adb shell content query --uri content://com.manifestexploitable.app.accounts/",
       "sqli_test": "adb shell content query --uri content://com.manifestexploitable.app.accounts/ --where \"1=1\"",
       "lfi_test": "adb shell content read --uri content://com.manifestexploitable.app.accounts/../../../../../../data/data/com.manifestexploitable.app/databases/",
+      "commands": [
+        {
+          "authority": "com.manifestexploitable.app.accounts",
+          "adb_command": "adb shell content query --uri content://com.manifestexploitable.app.accounts/",
+          "sqli_test": "adb shell content query --uri content://com.manifestexploitable.app.accounts/ --where \"1=1\"",
+          "lfi_test": "adb shell content read --uri content://com.manifestexploitable.app.accounts/../../../../../../data/data/com.manifestexploitable.app/databases/"
+        }
+      ],
       "path_permissions": [
         {
           "path": "/transactions",
@@ -149,11 +191,26 @@
     {
       "type": "provider",
       "name": "com.manifestexploitable.app.UserDataProvider",
+      "exported_reason": "explicit",
       "permission": null,
+      "permission_source": null,
+      "readPermission": "com.manifestexploitable.app.ACCESS_ACCOUNTS",
+      "writePermission": null,
       "grantUriPermissions": null,
+      "authorities": [
+        "com.manifestexploitable.app.userdata"
+      ],
       "adb_command": "adb shell content query --uri content://com.manifestexploitable.app.userdata/",
       "sqli_test": "adb shell content query --uri content://com.manifestexploitable.app.userdata/ --where \"1=1\"",
-      "lfi_test": "adb shell content read --uri content://com.manifestexploitable.app.userdata/../../../../../../data/data/com.manifestexploitable.app/databases/"
+      "lfi_test": "adb shell content read --uri content://com.manifestexploitable.app.userdata/../../../../../../data/data/com.manifestexploitable.app/databases/",
+      "commands": [
+        {
+          "authority": "com.manifestexploitable.app.userdata",
+          "adb_command": "adb shell content query --uri content://com.manifestexploitable.app.userdata/",
+          "sqli_test": "adb shell content query --uri content://com.manifestexploitable.app.userdata/ --where \"1=1\"",
+          "lfi_test": "adb shell content read --uri content://com.manifestexploitable.app.userdata/../../../../../../data/data/com.manifestexploitable.app/databases/"
+        }
+      ]
     }
   ]
 }

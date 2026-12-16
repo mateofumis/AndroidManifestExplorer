@@ -3,6 +3,8 @@
     package="com.manifestexploitable.app"
     android:sharedUserId="com.manifestexploitable.shared">
 
+    <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="30" />
+
     <!-- Dangerous permissions -->
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-permission android:name="android.permission.READ_SMS" />

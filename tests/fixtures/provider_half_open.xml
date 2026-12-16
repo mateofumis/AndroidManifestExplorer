@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Issue #2: a provider protected for read but not for write. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.half">
+    <application>
+        <provider android:name=".UserDataProvider" android:exported="true"
+            android:authorities="com.example.userdata"
+            android:readPermission="com.example.ACCESS_ACCOUNTS" />
+        <provider android:name=".Both" android:exported="true"
+            android:authorities="com.example.both"
+            android:permission="com.example.BOTH" />
+        <provider android:name=".Open" android:exported="true"
+            android:authorities="com.example.open" />
+    </application>
+</manifest>
