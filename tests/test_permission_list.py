@@ -35,6 +35,11 @@ def test_lists_are_consistent():
                    "android.permission.ADD_VOICEMAIL"):
         assert normal not in dangerous | special
     for new in ("POST_NOTIFICATIONS", "NEARBY_WIFI_DEVICES", "BODY_SENSORS_BACKGROUND",
-                "ACCESS_MEDIA_LOCATION", "BLUETOOTH_ADVERTISE"):
+                "ACCESS_MEDIA_LOCATION", "BLUETOOTH_ADVERTISE", "ACCESS_LOCAL_NETWORK", "RANGING"):
         assert f"android.permission.{new}" in dangerous
     assert len(dangerous) >= 40
+
+
+def test_every_permission_has_a_description():
+    for table in (ame.DANGEROUS_PERMISSIONS, ame.SPECIAL_PERMISSIONS):
+        assert all(desc.strip() for desc in table.values())
