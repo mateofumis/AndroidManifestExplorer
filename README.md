@@ -124,12 +124,12 @@ Matches all `<uses-permission>` declarations against 40+ known Android dangerous
 
 ### **Attack Surface**
 
-One panel per exported or implicitly-exported component, color-coded by type:
+One panel per exported or implicitly-exported component, color-coded by type. The permission shown is the one Android enforces: the component's own `android:permission`, or the `<application android:permission>` it inherits (marked `(from <application>)`).
 
 * 🟢 **Activities** (`am start -n`) — shows protecting permission, intent-filter actions/categories/MIME types, deep links with ready-to-run ADB commands, and MIME-type-only intents (e.g. `ACTION_SEND image/*`).
 * 🔵 **Services** (`am startservice -n`) — shows protecting permission and trigger command.
 * 🟣 **Receivers** (`am broadcast -n`) — shows protecting permission and trigger command.
-* 🔴 **Providers** (`content query --uri`) — shows protecting permission and generates three payloads per authority:
+* 🔴 **Providers** (`content query --uri`) — shows the read and write permissions separately (`android:readPermission` / `android:writePermission`, each falling back to `android:permission` and then to the application's), so a provider protected for reading but writable by any app stands out. Generates three payloads per authority:
   - Plain query: `adb shell content query --uri content://<authority>/`
   - SQLi test: same command with `--where "1=1"`
   - LFI test: `adb shell content read --uri content://<authority>/../../../../../../data/data/<package>/databases/`

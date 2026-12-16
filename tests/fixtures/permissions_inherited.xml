@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Issue #2: provider read/write permissions and the application-level permission. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.perms">
+    <application android:permission="com.example.APPWIDE">
+        <!-- Inherits com.example.APPWIDE -->
+        <activity android:name=".Inherits" android:exported="true" />
+        <!-- Its own permission wins -->
+        <service android:name=".OwnPermission" android:exported="true"
+            android:permission="com.example.OWN" />
+        <!-- readPermission only: write falls back to the application permission -->
+        <provider android:name=".ReadOnly" android:exported="true"
+            android:authorities="com.example.readonly"
+            android:readPermission="com.example.READ" />
+    </application>
+</manifest>

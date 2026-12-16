@@ -182,6 +182,20 @@ def analyze_deep_links(activity_node, package_name):
     return results
 
 
+def effective_permission(node, app_permission):
+    """The permission that protects a component, and where it comes from.
+
+    A component's android:permission falls back to <application android:permission>.
+    Returns (permission, source) with source 'component', 'application' or None.
+    """
+    own = get_attr(node, 'permission')
+    if own:
+        return own, 'component'
+    if app_permission:
+        return app_permission, 'application'
+    return None, None
+
+
 def _intent_filters(node):
     """Actions, categories and MIME types of each intent filter of a component."""
     intent_filters = []
@@ -224,8 +238,12 @@ def _dangerous_permissions(root):
     return found
 
 
-def _provider_entry(node, full_name, permission, package_name):
+def _provider_entry(node, full_name, permission, permission_source, package_name):
     authority = get_attr(node, 'authorities')
+    # A provider's read and write permissions fall back to its android:permission,
+    # which itself falls back to <application android:permission>.
+    read_permission = get_attr(node, 'readPermission') or permission
+    write_permission = get_attr(node, 'writePermission') or permission
     grant_uri = get_attr(node, 'grantUriPermissions')
 
     path_perms = []
@@ -239,6 +257,9 @@ def _provider_entry(node, full_name, permission, package_name):
     entry = {
         "type": "provider", "name": full_name,
         "permission": permission,
+        "permission_source": permission_source,
+        "readPermission": read_permission,
+        "writePermission": write_permission,
         "grantUriPermissions": grant_uri,
     }
     if authority:
@@ -254,10 +275,11 @@ def _provider_entry(node, full_name, permission, package_name):
     return entry
 
 
-def _component_entry(comp_type, node, full_name, permission, package_name):
+def _component_entry(comp_type, node, full_name, permission, permission_source, package_name):
     entry = {
         "type": comp_type, "name": full_name,
         "permission": permission,
+        "permission_source": permission_source,
         "intent_filters": _intent_filters(node),
         "adb_command": f"adb shell {COMPONENTS[comp_type]['cmd']} {package_name}/{full_name}",
     }
@@ -277,6 +299,7 @@ def _attack_surface(app_tag, package_name):
     surface = []
     if app_tag is None:
         return surface
+    app_permission = get_attr(app_tag, 'permission')
     for comp_type in COMPONENTS:
         for node in app_tag.findall(comp_type):
             name = get_attr(node, 'name')
@@ -291,11 +314,11 @@ def _attack_surface(app_tag, package_name):
                 continue
 
             full_name = resolve_class_name(name, package_name)
-            permission = get_attr(node, 'permission')
+            permission, permission_source = effective_permission(node, app_permission)
             if comp_type == 'provider':
-                surface.append(_provider_entry(node, full_name, permission, package_name))
+                surface.append(_provider_entry(node, full_name, permission, permission_source, package_name))
             else:
-                surface.append(_component_entry(comp_type, node, full_name, permission, package_name))
+                surface.append(_component_entry(comp_type, node, full_name, permission, permission_source, package_name))
     return surface
 
 
@@ -407,6 +430,13 @@ def _render_permissions(console, result):
     console.print(table)
 
 
+def _append_permission(lines, permission, inherited):
+    lines.append(permission, style="yellow")
+    if inherited:
+        lines.append("  (from <application>)", style="dim")
+    lines.append("  (check if custom/weak)\n", style="dim")
+
+
 def _component_panel(entry):
     """Rich panel for one exported component."""
     comp_type = entry["type"]
@@ -414,14 +444,25 @@ def _component_panel(entry):
     color, label = info['color'], info['label']
     lines = Text()
 
-    permission = entry.get("permission")
-    lines.append("  Permission  : ", style="dim")
-    if permission:
-        lines.append(permission, style="yellow")
-        lines.append("  (check if custom/weak)\n", style="dim")
+    inherited = entry.get("permission_source") == 'application'
+    if comp_type == 'provider' and (entry.get("readPermission") or entry.get("writePermission")):
+        for label_text, key, verb in (("Read perm   : ", "readPermission", "read"),
+                                      ("Write perm  : ", "writePermission", "write")):
+            lines.append("  " + label_text, style="dim")
+            value = entry.get(key)
+            if value:
+                _append_permission(lines, value, inherited and value == entry.get("permission"))
+            else:
+                lines.append("NONE  ", style="bold red")
+                lines.append(f"(any app can {verb})\n", style="red")
     else:
-        lines.append("NONE  ", style="bold red")
-        lines.append("(High Risk)\n", style="red")
+        lines.append("  Permission  : ", style="dim")
+        permission = entry.get("permission")
+        if permission:
+            _append_permission(lines, permission, inherited)
+        else:
+            lines.append("NONE  ", style="bold red")
+            lines.append("(High Risk)\n", style="red")
 
     if comp_type == 'provider':
         if entry.get("grantUriPermissions") == 'true':
