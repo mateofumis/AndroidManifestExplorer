@@ -113,9 +113,14 @@ def test_quiet(quiet_console):
     assert quiet_console.getvalue() == ""
 
 
-def test_no_color(capsys):
-    assert ame.main(["-f", str(SAMPLE), "--no-color"]) == 0
-    assert "\x1b[" not in capsys.readouterr().out
+@pytest.mark.parametrize("extra, styled", [([], True), (["--no-color"], False)])
+def test_no_color(monkeypatch, extra, styled):
+    buf = io.StringIO()
+    monkeypatch.setattr(ame, "console", Console(file=buf, width=200, highlight=False,
+                                                force_terminal=True, color_system="truecolor"))
+    assert ame.main(["-f", str(SAMPLE)] + extra) == 0
+    assert "Attack Surface" in buf.getvalue()
+    assert ("\x1b[" in buf.getvalue()) is styled
 
 
 @pytest.mark.parametrize("args, code", [
