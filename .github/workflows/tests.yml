@@ -31,4 +31,13 @@ jobs:
       - name: Test
         run: python -m pytest -q
       - name: Smoke test the command
-        run: AndroidManifestExplorer -f sample/AndroidManifest.xml -o /tmp/out.json && AndroidManifestExplorer --version
+        run: |
+          AndroidManifestExplorer --version
+          AndroidManifestExplorer -f sample/AndroidManifest.xml -o /tmp/out.json
+          AndroidManifestExplorer -f sample/AndroidManifest.xml --format sarif > /tmp/out.sarif
+          python -c "import json; assert json.load(open('/tmp/out.sarif'))['version'] == '2.1.0'"
+          set +e
+          AndroidManifestExplorer -f sample/AndroidManifest.xml -q --fail-on critical
+          status=$?
+          set -e
+          test "$status" -eq 3
