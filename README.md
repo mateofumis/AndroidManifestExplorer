@@ -13,7 +13,7 @@ A high-performance static analysis utility designed to automate the discovery of
 ## **🎯 Security Objectives**
 
 * **Attack Surface Mapping**: Identify all exported Activities, Services, Broadcast Receivers, and Content Providers.  
-* **Implicit Export Detection**: Flag components that are exported by default due to the presence of intent-filters without explicit `android:exported="false"` attributes.
+* **Implicit Export Detection**: Flag components that are exported by default due to the presence of intent-filters without explicit `android:exported="false"` attributes, and content providers that are exported by default because the app targets SDK 16 or lower. SDK levels are read from `<uses-sdk>` or, for apktool output, from the `apktool.yml` next to the manifest.
 * **Deep Link Analysis**: Extract URI schemes, hosts, and paths to facilitate intent-fuzzing and unauthorized navigation testing.
 * **MIME-Type Intent Detection**: Identify activities handling file-sharing and content intents (`ACTION_SEND`, `ACTION_VIEW` with MIME types) and generate targeted ADB commands.
 * **Dangerous Permissions Audit**: Match declared `<uses-permission>` entries against 40+ known dangerous Android permissions with risk descriptions.
@@ -87,6 +87,7 @@ Other options:
 
 | Option | Description |
 |--------|-------------|
+| `--min-sdk N`, `--target-sdk N` | Override the SDK levels found in `<uses-sdk>` or `apktool.yml` (apktool removes `<uses-sdk>` from the decoded manifest, so pass these if you scan a manifest copied out of its apktool folder) |
 | `-V`, `--version` | Print the version and exit |
 | `--debug` | Show the full traceback if something unexpected fails |
 

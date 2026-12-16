@@ -1,5 +1,10 @@
 {
   "package": "com.manifestexploitable.app",
+  "sdk": {
+    "minSdkVersion": 21,
+    "targetSdkVersion": 30,
+    "source": "uses-sdk"
+  },
   "app_flags": {
     "sharedUserId": "com.manifestexploitable.shared",
     "debuggable": "true",
@@ -20,6 +25,7 @@
     {
       "type": "activity",
       "name": "com.manifestexploitable.app.MainActivity",
+      "exported_reason": "intent-filter",
       "permission": null,
       "permission_source": null,
       "intent_filters": [
@@ -37,6 +43,7 @@
     {
       "type": "activity",
       "name": "com.manifestexploitable.app.TransferActivity",
+      "exported_reason": "explicit",
       "permission": null,
       "permission_source": null,
       "intent_filters": [],
@@ -45,6 +52,7 @@
     {
       "type": "activity",
       "name": "com.manifestexploitable.app.DeepLinkActivity",
+      "exported_reason": "explicit",
       "permission": null,
       "permission_source": null,
       "intent_filters": [
@@ -84,6 +92,7 @@
     {
       "type": "activity",
       "name": "com.manifestexploitable.app.AdminPanelActivity",
+      "exported_reason": "explicit",
       "permission": "com.manifestexploitable.app.ACCESS_ACCOUNTS",
       "permission_source": "component",
       "intent_filters": [],
@@ -92,6 +101,7 @@
     {
       "type": "receiver",
       "name": "com.manifestexploitable.app.SmsInterceptReceiver",
+      "exported_reason": "intent-filter",
       "permission": null,
       "permission_source": null,
       "intent_filters": [
@@ -106,6 +116,7 @@
     {
       "type": "receiver",
       "name": "com.manifestexploitable.app.AdminCommandReceiver",
+      "exported_reason": "explicit",
       "permission": null,
       "permission_source": null,
       "intent_filters": [],
@@ -114,6 +125,7 @@
     {
       "type": "service",
       "name": "com.manifestexploitable.app.DataSyncService",
+      "exported_reason": "intent-filter",
       "permission": null,
       "permission_source": null,
       "intent_filters": [
@@ -128,6 +140,7 @@
     {
       "type": "service",
       "name": "com.manifestexploitable.app.RemoteControlService",
+      "exported_reason": "explicit",
       "permission": "com.manifestexploitable.app.VIEW_TRANSACTIONS",
       "permission_source": "component",
       "intent_filters": [],
@@ -136,6 +149,7 @@
     {
       "type": "provider",
       "name": "com.manifestexploitable.app.AccountsProvider",
+      "exported_reason": "explicit",
       "permission": null,
       "permission_source": null,
       "readPermission": null,
@@ -160,6 +174,7 @@
     {
       "type": "provider",
       "name": "com.manifestexploitable.app.UserDataProvider",
+      "exported_reason": "explicit",
       "permission": null,
       "permission_source": null,
       "readPermission": "com.manifestexploitable.app.ACCESS_ACCOUNTS",

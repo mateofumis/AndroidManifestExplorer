@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Issue #3: providers are exported by default when targetSdkVersion <= 16. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.legacy">
+    <uses-sdk android:minSdkVersion="15" android:targetSdkVersion="16" />
+    <application>
+        <provider android:name=".LegacyProvider" android:authorities="com.example.legacy" />
+        <provider android:name=".Private" android:authorities="com.example.private" android:exported="false" />
+    </application>
+</manifest>

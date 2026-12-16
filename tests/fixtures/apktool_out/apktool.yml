@@ -1,0 +1,7 @@
+!!brut.androlib.meta.MetaInfo
+apkFileName: legacy.apk
+isFrameworkApk: false
+sdkInfo:
+  minSdkVersion: '14'
+  targetSdkVersion: '16'
+version: 2.9.3

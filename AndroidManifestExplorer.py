@@ -13,8 +13,10 @@ The work is split in three stages so each can be used and tested on its own:
 """
 import argparse
 import json
+import re
 import sys
 import xml.etree.ElementTree as ET
+from pathlib import Path
 
 from rich import box
 from rich.console import Console
@@ -196,6 +198,85 @@ def effective_permission(node, app_permission):
     return None, None
 
 
+def _sdk_int(value):
+    """'21' -> 21; codenames of preview SDKs and missing values -> None."""
+    try:
+        return int(str(value).strip().strip("'\""))
+    except (TypeError, ValueError):
+        return None
+
+
+def read_sdk_levels(root, manifest_path, min_sdk=None, target_sdk=None):
+    """minSdkVersion and targetSdkVersion of the app, and where they came from.
+
+    Looks at <uses-sdk> first, then at apktool.yml next to the manifest (apktool
+    moves <uses-sdk> there when it decodes an APK). min_sdk and target_sdk, from
+    the command line, override both.
+    """
+    levels = {"minSdkVersion": None, "targetSdkVersion": None}
+    sources = []
+
+    uses_sdk = root.find('uses-sdk')
+    if uses_sdk is not None:
+        for key in levels:
+            levels[key] = _sdk_int(get_attr(uses_sdk, key))
+        if any(v is not None for v in levels.values()):
+            sources.append("uses-sdk")
+
+    if all(v is None for v in levels.values()):
+        apktool_yml = Path(manifest_path).with_name("apktool.yml")
+        try:
+            text = apktool_yml.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        for key in levels:
+            m = re.search(rf"^\s*{key}:\s*['\"]?(\d+)", text, re.M)
+            if m:
+                levels[key] = int(m.group(1))
+        if any(v is not None for v in levels.values()):
+            sources.append("apktool.yml")
+
+    overridden = False
+    for key, value in (("minSdkVersion", min_sdk), ("targetSdkVersion", target_sdk)):
+        if value is not None:
+            levels[key] = value
+            overridden = True
+    if overridden:
+        sources.append("command line")
+
+    levels["source"] = ", ".join(sources) or None
+    return levels
+
+
+def _effective_target_sdk(sdk):
+    """Android uses minSdkVersion as the target when no targetSdkVersion is declared."""
+    target = sdk.get("targetSdkVersion")
+    return target if target is not None else sdk.get("minSdkVersion")
+
+
+def exported_reason(comp_type, node, sdk):
+    """Why a component is exported: 'explicit', 'intent-filter', 'sdk-default', or None if it isn't.
+
+    Without android:exported, activities, services and receivers are exported when they
+    have an intent filter. Providers are exported by default when the app targets
+    SDK 16 or lower (the framework checks targetSdkVersion; the docs also mention
+    minSdkVersion, which only matters when no target is declared).
+    """
+    exported = get_attr(node, 'exported')
+    if exported == 'true':
+        return 'explicit'
+    if exported is not None:
+        return None
+    if comp_type == 'provider':
+        target = _effective_target_sdk(sdk)
+        if target is not None and target <= 16:
+            return 'sdk-default'
+        return None
+    if node.find('intent-filter') is not None:
+        return 'intent-filter'
+    return None
+
+
 def _intent_filters(node):
     """Actions, categories and MIME types of each intent filter of a component."""
     intent_filters = []
@@ -295,7 +376,7 @@ def _component_entry(comp_type, node, full_name, permission, permission_source, 
     return entry
 
 
-def _attack_surface(app_tag, package_name):
+def _attack_surface(app_tag, package_name, sdk):
     surface = []
     if app_tag is None:
         return surface
@@ -308,18 +389,36 @@ def _attack_surface(app_tag, package_name):
             if get_attr(node, 'enabled') == 'false':
                 continue
 
-            exported = get_attr(node, 'exported')
-            has_intent_filter = node.find('intent-filter') is not None
-            if not (exported == 'true' or (exported is None and has_intent_filter)):
+            reason = exported_reason(comp_type, node, sdk)
+            if reason is None:
                 continue
 
             full_name = resolve_class_name(name, package_name)
             permission, permission_source = effective_permission(node, app_permission)
             if comp_type == 'provider':
-                surface.append(_provider_entry(node, full_name, permission, permission_source, package_name))
+                entry = _provider_entry(node, full_name, permission, permission_source, package_name)
             else:
-                surface.append(_component_entry(comp_type, node, full_name, permission, permission_source, package_name))
+                entry = _component_entry(comp_type, node, full_name, permission, permission_source, package_name)
+            surface.append(_with_reason(entry, reason))
     return surface
+
+
+def _with_reason(entry, reason):
+    """Insert "exported_reason" right after "name" so the JSON reads in a natural order."""
+    out = {}
+    for key, value in entry.items():
+        out[key] = value
+        if key == "name":
+            out["exported_reason"] = reason
+    return out
+
+
+def _providers_with_unknown_export(app_tag, sdk):
+    """Providers without android:exported whose default can't be decided (SDK levels unknown)."""
+    if app_tag is None or _effective_target_sdk(sdk) is not None:
+        return 0
+    return sum(1 for node in app_tag.findall('provider')
+               if get_attr(node, 'exported') is None and get_attr(node, 'enabled') != 'false')
 
 
 def _parse(manifest_path):
@@ -333,21 +432,25 @@ def _parse(manifest_path):
         raise ManifestError("Not a valid XML file. Did you decompile it with APKtool/Jadx?") from None
 
 
-def analyze(manifest_path):
+def analyze(manifest_path, min_sdk=None, target_sdk=None):
     """Parse a decoded AndroidManifest.xml and return the findings.
 
+    min_sdk and target_sdk override the SDK levels found in the manifest or apktool.yml.
     Raises ManifestError if the file can't be read or parsed.
     """
     root = _parse(manifest_path)
     package_name = root.get('package') or "unknown.package"
     app_tag = root.find('application')
+    sdk = read_sdk_levels(root, manifest_path, min_sdk, target_sdk)
 
     return {
         "package": package_name,
+        "sdk": sdk,
         "app_flags": _app_flags(root, app_tag),
         "dangerous_permissions": _dangerous_permissions(root),
-        "attack_surface": _attack_surface(app_tag, package_name),
+        "attack_surface": _attack_surface(app_tag, package_name, sdk),
         "_manifest_path": str(manifest_path),
+        "_providers_unknown_export": _providers_with_unknown_export(app_tag, sdk),
     }
 
 
@@ -370,6 +473,16 @@ def write_json(result, output_path):
 # --------------------------------------------------------------------------
 # Rendering
 # --------------------------------------------------------------------------
+
+def _sdk_summary(sdk):
+    if sdk.get("minSdkVersion") is None and sdk.get("targetSdkVersion") is None:
+        return "[dim]unknown (no <uses-sdk> or apktool.yml found)[/dim]"
+    parts = []
+    for label, key in (("minSdk", "minSdkVersion"), ("targetSdk", "targetSdkVersion")):
+        value = sdk.get(key)
+        parts.append(f"{label} [cyan]{value if value is not None else '?'}[/cyan]")
+    return " · ".join(parts) + f"  [dim]({escape(sdk.get('source') or '')})[/dim]"
+
 
 def _flag_rows(flags, package_name):
     rows = []
@@ -444,6 +557,14 @@ def _component_panel(entry):
     color, label = info['color'], info['label']
     lines = Text()
 
+    reason = entry.get("exported_reason")
+    if reason == 'intent-filter':
+        lines.append("  Exported    : ", style="dim")
+        lines.append("implicitly (has an intent-filter, no android:exported)\n", style="yellow")
+    elif reason == 'sdk-default':
+        lines.append("  Exported    : ", style="dim")
+        lines.append("by default (targetSdkVersion ≤ 16, no android:exported)\n", style="yellow")
+
     inherited = entry.get("permission_source") == 'application'
     if comp_type == 'provider' and (entry.get("readPermission") or entry.get("writePermission")):
         for label_text, key, verb in (("Read perm   : ", "readPermission", "read"),
@@ -515,7 +636,8 @@ def _component_panel(entry):
 def render(result, console, output_path=None):
     """Print the findings of analyze() to a Rich console."""
     console.print(Panel(
-        f"[bold white]Package:[/bold white] [cyan]{escape(result['package'])}[/cyan]",
+        f"[bold white]Package:[/bold white] [cyan]{escape(result['package'])}[/cyan]\n"
+        f"[bold white]SDK    :[/bold white] {_sdk_summary(result.get('sdk') or {})}",
         title="[bold cyan]AndroidManifestExplorer[/bold cyan]",
         subtitle=f"[dim]{escape(result.get('_manifest_path', ''))}[/dim]",
         border_style="cyan",
@@ -523,6 +645,11 @@ def render(result, console, output_path=None):
         padding=(0, 2),
     ))
     console.print()
+    unknown = result.get("_providers_unknown_export")
+    if unknown:
+        console.print(f"  [yellow]Note:[/yellow] {unknown} provider(s) have no android:exported and the SDK levels are unknown. "
+                      "Providers are exported by default when targetSdkVersion is 16 or lower; "
+                      "pass [cyan]--target-sdk[/cyan] (or keep apktool.yml next to the manifest) to check them.\n")
 
     _render_flags(console, result)
     _render_permissions(console, result)
@@ -548,13 +675,13 @@ def render(result, console, output_path=None):
 # Entry points
 # --------------------------------------------------------------------------
 
-def analyze_manifest(manifest_path, output_path=None, console=None):
+def analyze_manifest(manifest_path, output_path=None, console=None, min_sdk=None, target_sdk=None):
     """Analyze a manifest, print the findings and optionally save them as JSON.
 
     Returns the result of analyze(). Raises ManifestError if the manifest can't be read.
     """
     out = console if console is not None else globals()['console']
-    result = analyze(manifest_path)
+    result = analyze(manifest_path, min_sdk=min_sdk, target_sdk=target_sdk)
     render(result, out, output_path)
     if output_path:
         write_json(result, output_path)
@@ -566,6 +693,8 @@ def build_parser():
                                      description='AndroidManifestExplorer - Mobile Security Tool')
     parser.add_argument('-f', '--file', required=True, help='Path to AndroidManifest.xml (Decompiled with APKtool/Jadx)')
     parser.add_argument('-o', '--output', help='Save results to a JSON file')
+    parser.add_argument('--min-sdk', type=int, metavar='N', help='Override minSdkVersion (read from <uses-sdk> or apktool.yml otherwise)')
+    parser.add_argument('--target-sdk', type=int, metavar='N', help='Override targetSdkVersion (read from <uses-sdk> or apktool.yml otherwise)')
     parser.add_argument('--debug', action='store_true', help='Show the full traceback on unexpected errors')
     parser.add_argument('-V', '--version', action='version', version=f'%(prog)s {__version__}')
     return parser
@@ -575,7 +704,7 @@ def main(argv=None):
     """Command-line entry point. Returns the exit code."""
     args = build_parser().parse_args(argv)
     try:
-        analyze_manifest(args.file, args.output)
+        analyze_manifest(args.file, args.output, min_sdk=args.min_sdk, target_sdk=args.target_sdk)
     except ManifestError as e:
         console.print(f"[bold red][!] Error:[/bold red] {escape(str(e))}")
         return 1
