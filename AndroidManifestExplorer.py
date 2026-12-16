@@ -1,17 +1,30 @@
 #!/usr/bin/env python3
 # Author: Mateo Fumis (hackermater) - linkedin.com/in/mateo-gabriel-fumis
-import xml.etree.ElementTree as ET
+"""AndroidManifestExplorer: map the attack surface of an Android app from its AndroidManifest.xml.
+
+The work is split in three stages so each can be used and tested on its own:
+
+* ``analyze(path)`` parses the manifest and returns the findings as a plain dict
+  (the same structure that ``-o`` writes as JSON).
+* ``render(result, console)`` prints those findings with Rich.
+* ``main()`` is the command-line interface.
+
+``analyze_manifest(path, output_path)`` runs all of it, as earlier versions did.
+"""
 import argparse
 import json
 import sys
+import xml.etree.ElementTree as ET
 
-from rich.console import Console
-from rich.panel import Panel
-from rich.table import Table
-from rich.rule import Rule
-from rich.text import Text
 from rich import box
+from rich.console import Console
 from rich.markup import escape
+from rich.panel import Panel
+from rich.rule import Rule
+from rich.table import Table
+from rich.text import Text
+
+__version__ = "2.2.0"
 
 console = Console(highlight=False)
 
@@ -59,8 +72,38 @@ DANGEROUS_PERMISSIONS = {
     'android.permission.READ_MEDIA_VISUAL_USER_SELECTED': "Allows access to user-selected images and videos only.",
 }
 
+# Component tag -> how to trigger it and how to show it.
+COMPONENTS = {
+    'activity':       {'cmd': 'am start -n',        'color': 'green',   'label': 'ACTIVITY'},
+    'activity-alias': {'cmd': 'am start -n',        'color': 'green',   'label': 'ACTIVITY-ALIAS'},
+    'receiver':       {'cmd': 'am broadcast -n',     'color': 'magenta', 'label': 'RECEIVER'},
+    'service':        {'cmd': 'am startservice -n',  'color': 'blue',    'label': 'SERVICE'},
+    'provider':       {'cmd': 'content query --uri', 'color': 'red',     'label': 'PROVIDER'},
+}
+
+SEVERITY_ORDER = {"CRITICAL": 0, "WARN": 1, "INFO": 2}
+
+
+class ManifestError(Exception):
+    """The manifest can't be read or parsed."""
+
+
+# --------------------------------------------------------------------------
+# Parsing helpers
+# --------------------------------------------------------------------------
+
 def get_attr(element, attr_name):
     return element.get(f"{ANDROID_NS}{attr_name}")
+
+
+def resolve_class_name(name, package_name):
+    """Expand a manifest class name ('.Foo', 'Foo' or 'com.x.Foo') to a full class name."""
+    if name.startswith('.'):
+        return f"{package_name}{name}"
+    if '.' not in name:
+        return f"{package_name}.{name}"
+    return name
+
 
 def analyze_deep_links(activity_node, package_name):
     results = []
@@ -138,323 +181,370 @@ def analyze_deep_links(activity_node, package_name):
 
     return results
 
-def _cmd_text(cmd):
-    """Dim monospace styling for ADB/shell commands."""
-    return Text(f"$ {cmd}", style="dim cyan")
 
-def analyze_manifest(manifest_path, output_path=None):
+def _intent_filters(node):
+    """Actions, categories and MIME types of each intent filter of a component."""
+    intent_filters = []
+    for intent in node.findall('intent-filter'):
+        actions    = [get_attr(a, 'name') for a in intent.findall('action')   if get_attr(a, 'name')]
+        categories = [get_attr(c, 'name') for c in intent.findall('category') if get_attr(c, 'name')]
+        mime_types = [get_attr(d, 'mimeType') for d in intent.findall('data') if get_attr(d, 'mimeType')]
+        if actions or categories or mime_types:
+            entry_if = {}
+            if actions:    entry_if["actions"]    = actions
+            if categories: entry_if["categories"] = categories
+            if mime_types: entry_if["mime_types"] = mime_types
+            intent_filters.append(entry_if)
+    return intent_filters
+
+
+# --------------------------------------------------------------------------
+# Analysis
+# --------------------------------------------------------------------------
+
+def _app_flags(root, app_tag):
+    flags = {}
+    shared_user_id = root.get(f"{ANDROID_NS}sharedUserId")
+    if shared_user_id:
+        flags["sharedUserId"] = shared_user_id
+    if app_tag is not None:
+        for key in ("debuggable", "allowBackup", "testOnly", "usesCleartextTraffic", "networkSecurityConfig"):
+            val = get_attr(app_tag, key)
+            if val is not None:
+                flags[key] = val
+    return flags
+
+
+def _dangerous_permissions(root):
+    found = []
+    for perm_tag in root.findall('uses-permission'):
+        perm_name = get_attr(perm_tag, 'name')
+        if perm_name and perm_name in DANGEROUS_PERMISSIONS:
+            found.append(perm_name)
+    return found
+
+
+def _provider_entry(node, full_name, permission, package_name):
+    authority = get_attr(node, 'authorities')
+    grant_uri = get_attr(node, 'grantUriPermissions')
+
+    path_perms = []
+    for pp in node.findall('path-permission'):
+        path_perms.append({
+            "path": get_attr(pp, 'path') or get_attr(pp, 'pathPrefix') or get_attr(pp, 'pathPattern'),
+            "readPermission": get_attr(pp, 'readPermission'),
+            "writePermission": get_attr(pp, 'writePermission'),
+        })
+
+    entry = {
+        "type": "provider", "name": full_name,
+        "permission": permission,
+        "grantUriPermissions": grant_uri,
+    }
+    if authority:
+        auth_clean = authority.split(';')[0]
+        cmd = COMPONENTS['provider']['cmd']
+        entry["adb_command"] = f"adb shell {cmd} content://{auth_clean}/"
+        entry["sqli_test"]   = f"adb shell {cmd} content://{auth_clean}/ --where \"1=1\""
+        entry["lfi_test"]    = f"adb shell content read --uri content://{auth_clean}/../../../../../../data/data/{package_name}/databases/"
+    else:
+        entry["_hidden_from_json"] = True
+    if path_perms:
+        entry["path_permissions"] = path_perms
+    return entry
+
+
+def _component_entry(comp_type, node, full_name, permission, package_name):
+    entry = {
+        "type": comp_type, "name": full_name,
+        "permission": permission,
+        "intent_filters": _intent_filters(node),
+        "adb_command": f"adb shell {COMPONENTS[comp_type]['cmd']} {package_name}/{full_name}",
+    }
+    if comp_type == 'activity-alias':
+        target_activity = get_attr(node, 'targetActivity')
+        if target_activity:
+            entry["targetActivity"] = resolve_class_name(target_activity, package_name)
+
+    if comp_type in ('activity', 'activity-alias') and node.find('intent-filter') is not None:
+        deep_links = analyze_deep_links(node, package_name)
+        if deep_links:
+            entry["deep_links"] = deep_links
+    return entry
+
+
+def _attack_surface(app_tag, package_name):
+    surface = []
+    if app_tag is None:
+        return surface
+    for comp_type in COMPONENTS:
+        for node in app_tag.findall(comp_type):
+            name = get_attr(node, 'name')
+            if not name:
+                continue
+            if get_attr(node, 'enabled') == 'false':
+                continue
+
+            exported = get_attr(node, 'exported')
+            has_intent_filter = node.find('intent-filter') is not None
+            if not (exported == 'true' or (exported is None and has_intent_filter)):
+                continue
+
+            full_name = resolve_class_name(name, package_name)
+            permission = get_attr(node, 'permission')
+            if comp_type == 'provider':
+                surface.append(_provider_entry(node, full_name, permission, package_name))
+            else:
+                surface.append(_component_entry(comp_type, node, full_name, permission, package_name))
+    return surface
+
+
+def _parse(manifest_path):
     try:
-        tree = ET.parse(manifest_path)
-        root = tree.getroot()
-        package_name = root.get('package') or "unknown.package"
-
-        # Banner
-        console.print(Panel(
-            f"[bold white]Package:[/bold white] [cyan]{escape(package_name)}[/cyan]",
-            title="[bold cyan]AndroidManifestExplorer[/bold cyan]",
-            subtitle=f"[dim]{escape(manifest_path)}[/dim]",
-            border_style="cyan",
-            expand=True,
-            padding=(0, 2),
-        ))
-        console.print()
-
-        result = {
-            "package": package_name,
-            "app_flags": {},
-            "dangerous_permissions": [],
-            "attack_surface": []
-        }
-
-        # --- sharedUserId ---
-        shared_user_id = root.get(f"{ANDROID_NS}sharedUserId")
-        if shared_user_id:
-            result["app_flags"]["sharedUserId"] = shared_user_id
-
-        # --- uses-permission audit ---
-        dangerous_found = []
-        for perm_tag in root.findall('uses-permission'):
-            perm_name = get_attr(perm_tag, 'name')
-            if perm_name and perm_name in DANGEROUS_PERMISSIONS:
-                dangerous_found.append(perm_name)
-
-        if dangerous_found:
-            result["dangerous_permissions"] = dangerous_found
-
-        # --- <application> flags ---
-        app_tag = root.find('application')
-        debuggable = allow_backup = test_only = cleartext = network_config = None
-
-        if app_tag is not None:
-            debuggable    = get_attr(app_tag, 'debuggable')
-            allow_backup  = get_attr(app_tag, 'allowBackup')
-            test_only     = get_attr(app_tag, 'testOnly')
-            cleartext     = get_attr(app_tag, 'usesCleartextTraffic')
-            network_config = get_attr(app_tag, 'networkSecurityConfig')
-
-            for key, val in {
-                "debuggable": debuggable,
-                "allowBackup": allow_backup,
-                "testOnly": test_only,
-                "usesCleartextTraffic": cleartext,
-                "networkSecurityConfig": network_config,
-            }.items():
-                if val is not None:
-                    result["app_flags"][key] = val
-
-        # App Flags table
-        flags_rows = []
-        if shared_user_id:
-            flags_rows.append(("sharedUserId", shared_user_id, "yellow", "WARN",
-                               "Shares UID with other apps — check companion packages for privilege escalation."))
-        if debuggable == 'true':
-            flags_rows.append(("debuggable", "true", "red", "CRITICAL",
-                               "Potential data extraction and RCE."))
-        if allow_backup == 'true':
-            flags_rows.append(("allowBackup", "true", "red", "CRITICAL",
-                               f"Potential data theft via 'adb backup {escape(package_name)}'."))
-        if test_only == 'true':
-            flags_rows.append(("testOnly", "true", "blue", "INFO", "Test/Debug APK."))
-        if cleartext == 'true':
-            flags_rows.append(("usesCleartextTraffic", "true", "yellow", "WARN",
-                               "App permits cleartext HTTP traffic (MITM risk)."))
-        if network_config:
-            flags_rows.append(("networkSecurityConfig", network_config, "yellow", "INFO",
-                               "Review custom network security policy."))
-
-        severity_order = {"CRITICAL": 0, "WARN": 1, "INFO": 2}
-        flags_rows.sort(key=lambda r: severity_order.get(r[3], 99))
-
-        if flags_rows:
-            console.print(Rule("[bold cyan]App Flags[/bold cyan]", style="cyan"))
-            flags_table = Table(box=box.SIMPLE_HEAD, show_header=True, header_style="bold white",
-                                padding=(0, 1), expand=False)
-            flags_table.add_column("Severity", style="bold", min_width=8)
-            flags_table.add_column("Flag", style="bold white", min_width=24)
-            flags_table.add_column("Value", min_width=8)
-            flags_table.add_column("Note")
-            for flag, value, color, severity, note in flags_rows:
-                flags_table.add_row(
-                    f"[{color}]{severity}[/{color}]",
-                    flag,
-                    f"[{color}]{escape(value)}[/{color}]",
-                    note,
-                )
-            console.print(flags_table)
-
-        # Dangerous permissions table
-        if dangerous_found:
-            console.print(Rule("[bold yellow]Dangerous Permissions[/bold yellow]", style="yellow"))
-            perm_table = Table(box=box.SIMPLE_HEAD, show_header=True, header_style="bold white",
-                               padding=(0, 1), expand=False)
-            perm_table.add_column("#", style="dim", min_width=3)
-            perm_table.add_column("Permission", style="yellow")
-            perm_table.add_column("Description", style="dim")
-            for i, p in enumerate(dangerous_found, 1):
-                perm_table.add_row(str(i), p, DANGEROUS_PERMISSIONS.get(p, ""))
-            console.print(perm_table)
-
-        # Attack Surface
-        console.print(Rule("[bold green]Attack Surface[/bold green]", style="green"))
-        console.print()
-
-        components = {
-            'activity':       {'cmd': 'am start -n',        'color': 'green',   'label': 'ACTIVITY'},
-            'activity-alias': {'cmd': 'am start -n',        'color': 'green',   'label': 'ACTIVITY-ALIAS'},
-            'receiver':       {'cmd': 'am broadcast -n',     'color': 'magenta', 'label': 'RECEIVER'},
-            'service':        {'cmd': 'am startservice -n',  'color': 'blue',    'label': 'SERVICE'},
-            'provider':       {'cmd': 'content query --uri', 'color': 'red',     'label': 'PROVIDER'},
-        }
-
-        component_count = 0
-
-        if app_tag is not None:
-            for comp_type, info in components.items():
-                for node in app_tag.findall(comp_type):
-                    name = get_attr(node, 'name')
-                    exported = get_attr(node, 'exported')
-                    enabled = get_attr(node, 'enabled')
-                    permission = get_attr(node, 'permission')
-
-                    if not name: continue
-                    if enabled == 'false': continue
-
-                    if name.startswith('.'):
-                        full_name = f"{package_name}{name}"
-                    elif '.' not in name:
-                        full_name = f"{package_name}.{name}"
-                    else:
-                        full_name = name
-
-                    has_intent_filter = node.find('intent-filter') is not None
-                    is_vuln = exported == 'true' or (exported is None and has_intent_filter)
-
-                    if not is_vuln:
-                        continue
-
-                    component_count += 1
-                    color = info['color']
-                    label = info['label']
-
-                    # Build panel content
-                    panel_lines = Text()
-
-                    # Permission line
-                    if permission:
-                        panel_lines.append("  Permission  : ", style="dim")
-                        panel_lines.append(permission, style="yellow")
-                        panel_lines.append("  (check if custom/weak)\n", style="dim")
-                    else:
-                        panel_lines.append("  Permission  : ", style="dim")
-                        panel_lines.append("NONE  ", style="bold red")
-                        panel_lines.append("(High Risk)\n", style="red")
-
-                    # Provider-specific
-                    entry = None
-                    if comp_type == 'provider':
-                        authority = get_attr(node, 'authorities')
-                        grant_uri = get_attr(node, 'grantUriPermissions')
-
-                        if grant_uri == 'true':
-                            panel_lines.append("  grantUriPermissions: true  ", style="dim")
-                            panel_lines.append("Any app can be granted temporary URI access.\n", style="yellow")
-
-                        path_perms = []
-                        for pp in node.findall('path-permission'):
-                            path_perms.append({
-                                "path": get_attr(pp, 'path') or get_attr(pp, 'pathPrefix') or get_attr(pp, 'pathPattern'),
-                                "readPermission": get_attr(pp, 'readPermission'),
-                                "writePermission": get_attr(pp, 'writePermission'),
-                            })
-                        if path_perms:
-                            panel_lines.append(f"  path-permission      : {len(path_perms)} element(s)  ", style="dim")
-                            panel_lines.append("Review for permission bypass.\n", style="yellow")
-
-                        if authority:
-                            auth_clean = authority.split(';')[0]
-                            adb_cmd   = f"adb shell {info['cmd']} content://{auth_clean}/"
-                            sqli_cmd  = f"adb shell {info['cmd']} content://{auth_clean}/ --where \"1=1\""
-                            lfi_cmd   = f"adb shell content read --uri content://{auth_clean}/../../../../../../data/data/{package_name}/databases/"
-                            panel_lines.append("\n")
-                            panel_lines.append("  $ " + adb_cmd  + "\n", style="dim cyan")
-                            panel_lines.append("  $ " + sqli_cmd + "  ", style="dim cyan")
-                            panel_lines.append("[SQLi test]\n", style="dim yellow")
-                            panel_lines.append("  $ " + lfi_cmd  + "  ", style="dim cyan")
-                            panel_lines.append("[LFI test]\n", style="dim yellow")
-
-                            entry = {
-                                "type": comp_type, "name": full_name,
-                                "permission": permission,
-                                "grantUriPermissions": grant_uri,
-                                "adb_command": adb_cmd,
-                                "sqli_test": sqli_cmd,
-                                "lfi_test": lfi_cmd,
-                            }
-                            if path_perms:
-                                entry["path_permissions"] = path_perms
-                    else:
-                        adb_cmd = f"adb shell {info['cmd']} {package_name}/{full_name}"
-                        panel_lines.append("\n")
-
-                        target_activity = None
-                        if comp_type == 'activity-alias':
-                            target_activity = get_attr(node, 'targetActivity')
-                            if target_activity:
-                                if target_activity.startswith('.'):
-                                    target_activity = f"{package_name}{target_activity}"
-                                elif '.' not in target_activity:
-                                    target_activity = f"{package_name}.{target_activity}"
-                                panel_lines.append("  Target      : ", style="dim")
-                                panel_lines.append(target_activity + "\n", style="yellow")
-
-                        panel_lines.append("  $ " + adb_cmd + "\n", style="dim cyan")
-
-                        # intent-filter actions/categories
-                        intent_filters = []
-                        for intent in node.findall('intent-filter'):
-                            actions    = [get_attr(a, 'name') for a in intent.findall('action')   if get_attr(a, 'name')]
-                            categories = [get_attr(c, 'name') for c in intent.findall('category') if get_attr(c, 'name')]
-                            mime_types = [get_attr(d, 'mimeType') for d in intent.findall('data') if get_attr(d, 'mimeType')]
-                            if actions or categories or mime_types:
-                                entry_if = {}
-                                if actions:    entry_if["actions"]    = actions
-                                if categories: entry_if["categories"] = categories
-                                if mime_types: entry_if["mime_types"] = mime_types
-                                intent_filters.append(entry_if)
-
-                        entry = {
-                            "type": comp_type, "name": full_name,
-                            "permission": permission,
-                            "intent_filters": intent_filters,
-                            "adb_command": adb_cmd,
-                        }
-                        if target_activity:
-                            entry["targetActivity"] = target_activity
-
-                        if comp_type in ('activity', 'activity-alias') and has_intent_filter:
-                            deep_links = analyze_deep_links(node, package_name)
-                            if deep_links:
-                                entry["deep_links"] = deep_links
-                                uri_links  = [dl for dl in deep_links if dl.get("uri")]
-                                mime_links = [dl for dl in deep_links if not dl.get("uri")]
-                                if uri_links:
-                                    panel_lines.append("\n  Deep Links:\n", style="bold cyan")
-                                    for dl in uri_links:
-                                        panel_lines.append("  [★] ", style="bold green")
-                                        panel_lines.append(dl["uri"] + "\n", style="bright_green")
-                                        panel_lines.append("      $ " + dl["attack_command"] + "\n", style="dim cyan")
-                                if mime_links:
-                                    panel_lines.append("\n  MIME-Type Intents:\n", style="bold magenta")
-                                    for dl in mime_links:
-                                        panel_lines.append("  [✉] ", style="bold magenta")
-                                        panel_lines.append(f"{dl['action']}  ", style="bright_magenta")
-                                        panel_lines.append(f"({dl['mime_type']})\n", style="white")
-                                        panel_lines.append("      $ " + dl["attack_command"] + "\n", style="dim cyan")
-
-                    console.print(Panel(
-                        panel_lines,
-                        title=f"[bold {color}][{label}][/bold {color}]  [white]{escape(full_name)}[/white]",
-                        border_style=color,
-                        padding=(0, 1),
-                        expand=True,
-                    ))
-
-                    if entry is not None:
-                        result["attack_surface"].append(entry)
-
-        if component_count == 0:
-            console.print("  [dim]No exported components found.[/dim]\n")
-
-        # Footer summary
-        console.print()
-        summary_parts = [f"[bold]{component_count}[/bold] component(s) found"]
-        summary_parts.append(f"[bold]{len(dangerous_found)}[/bold] dangerous permission(s)")
-        if output_path:
-            summary_parts.append(f"output → [cyan]{output_path}[/cyan]")
-        console.print(Rule(f"[dim]{' · '.join(summary_parts)}[/dim]", style="dim"))
-
-        if output_path:
-            with open(output_path, 'w', encoding='utf-8') as f:
-                json.dump(result, f, indent=2)
-
+        return ET.parse(manifest_path).getroot()
     except FileNotFoundError:
-        console.print(f"[bold red][!] Error:[/bold red] File not found: [cyan]{escape(manifest_path)}[/cyan]")
-        sys.exit(1)
+        raise ManifestError(f"File not found: {manifest_path}") from None
+    except IsADirectoryError:
+        raise ManifestError(f"Expected a file, got a directory: {manifest_path}") from None
     except ET.ParseError:
-        console.print("[bold red][!] Error:[/bold red] Not a valid XML file. Did you decompile it with APKtool/Jadx?")
-        sys.exit(1)
-    except Exception as e:
-        console.print(f"[bold red][!] Unexpected error:[/bold red] {e}")
-        sys.exit(1)
+        raise ManifestError("Not a valid XML file. Did you decompile it with APKtool/Jadx?") from None
 
-def main():
-    """Main entry point for console_scripts"""
-    parser = argparse.ArgumentParser(description='AndroidManifestExplorer - Mobile Security Tool')
+
+def analyze(manifest_path):
+    """Parse a decoded AndroidManifest.xml and return the findings.
+
+    Raises ManifestError if the file can't be read or parsed.
+    """
+    root = _parse(manifest_path)
+    package_name = root.get('package') or "unknown.package"
+    app_tag = root.find('application')
+
+    return {
+        "package": package_name,
+        "app_flags": _app_flags(root, app_tag),
+        "dangerous_permissions": _dangerous_permissions(root),
+        "attack_surface": _attack_surface(app_tag, package_name),
+        "_manifest_path": str(manifest_path),
+    }
+
+
+def to_json(result):
+    """The JSON-ready part of a result: private keys (starting with '_') are left out."""
+    def clean(value):
+        if isinstance(value, dict):
+            return {k: clean(v) for k, v in value.items() if not k.startswith('_')}
+        if isinstance(value, list):
+            return [clean(v) for v in value if not (isinstance(v, dict) and v.get('_hidden_from_json'))]
+        return value
+    return clean(result)
+
+
+def write_json(result, output_path):
+    with open(output_path, 'w', encoding='utf-8') as f:
+        json.dump(to_json(result), f, indent=2)
+
+
+# --------------------------------------------------------------------------
+# Rendering
+# --------------------------------------------------------------------------
+
+def _flag_rows(flags, package_name):
+    rows = []
+    if flags.get("sharedUserId"):
+        rows.append(("sharedUserId", flags["sharedUserId"], "yellow", "WARN",
+                     "Shares UID with other apps — check companion packages for privilege escalation."))
+    if flags.get("debuggable") == 'true':
+        rows.append(("debuggable", "true", "red", "CRITICAL",
+                     "Potential data extraction and RCE."))
+    if flags.get("allowBackup") == 'true':
+        rows.append(("allowBackup", "true", "red", "CRITICAL",
+                     f"Potential data theft via 'adb backup {escape(package_name)}'."))
+    if flags.get("testOnly") == 'true':
+        rows.append(("testOnly", "true", "blue", "INFO", "Test/Debug APK."))
+    if flags.get("usesCleartextTraffic") == 'true':
+        rows.append(("usesCleartextTraffic", "true", "yellow", "WARN",
+                     "App permits cleartext HTTP traffic (MITM risk)."))
+    if flags.get("networkSecurityConfig"):
+        rows.append(("networkSecurityConfig", flags["networkSecurityConfig"], "yellow", "INFO",
+                     "Review custom network security policy."))
+    rows.sort(key=lambda r: SEVERITY_ORDER.get(r[3], 99))
+    return rows
+
+
+def _render_flags(console, result):
+    rows = _flag_rows(result["app_flags"], result["package"])
+    if not rows:
+        return
+    console.print(Rule("[bold cyan]App Flags[/bold cyan]", style="cyan"))
+    table = Table(box=box.SIMPLE_HEAD, show_header=True, header_style="bold white",
+                  padding=(0, 1), expand=False)
+    table.add_column("Severity", style="bold", min_width=8)
+    table.add_column("Flag", style="bold white", min_width=24)
+    table.add_column("Value", min_width=8)
+    table.add_column("Note")
+    for flag, value, color, severity, note in rows:
+        table.add_row(
+            f"[{color}]{severity}[/{color}]",
+            flag,
+            f"[{color}]{escape(value)}[/{color}]",
+            note,
+        )
+    console.print(table)
+
+
+def _render_permissions(console, result):
+    perms = result["dangerous_permissions"]
+    if not perms:
+        return
+    console.print(Rule("[bold yellow]Dangerous Permissions[/bold yellow]", style="yellow"))
+    table = Table(box=box.SIMPLE_HEAD, show_header=True, header_style="bold white",
+                  padding=(0, 1), expand=False)
+    table.add_column("#", style="dim", min_width=3)
+    table.add_column("Permission", style="yellow")
+    table.add_column("Description", style="dim")
+    for i, p in enumerate(perms, 1):
+        table.add_row(str(i), p, DANGEROUS_PERMISSIONS.get(p, ""))
+    console.print(table)
+
+
+def _component_panel(entry):
+    """Rich panel for one exported component."""
+    comp_type = entry["type"]
+    info = COMPONENTS[comp_type]
+    color, label = info['color'], info['label']
+    lines = Text()
+
+    permission = entry.get("permission")
+    lines.append("  Permission  : ", style="dim")
+    if permission:
+        lines.append(permission, style="yellow")
+        lines.append("  (check if custom/weak)\n", style="dim")
+    else:
+        lines.append("NONE  ", style="bold red")
+        lines.append("(High Risk)\n", style="red")
+
+    if comp_type == 'provider':
+        if entry.get("grantUriPermissions") == 'true':
+            lines.append("  grantUriPermissions: true  ", style="dim")
+            lines.append("Any app can be granted temporary URI access.\n", style="yellow")
+        path_perms = entry.get("path_permissions")
+        if path_perms:
+            lines.append(f"  path-permission      : {len(path_perms)} element(s)  ", style="dim")
+            lines.append("Review for permission bypass.\n", style="yellow")
+        if entry.get("adb_command"):
+            lines.append("\n")
+            lines.append("  $ " + entry["adb_command"] + "\n", style="dim cyan")
+            lines.append("  $ " + entry["sqli_test"] + "  ", style="dim cyan")
+            lines.append("[SQLi test]\n", style="dim yellow")
+            lines.append("  $ " + entry["lfi_test"] + "  ", style="dim cyan")
+            lines.append("[LFI test]\n", style="dim yellow")
+    else:
+        lines.append("\n")
+        if entry.get("targetActivity"):
+            lines.append("  Target      : ", style="dim")
+            lines.append(entry["targetActivity"] + "\n", style="yellow")
+        lines.append("  $ " + entry["adb_command"] + "\n", style="dim cyan")
+
+        deep_links = entry.get("deep_links") or []
+        uri_links  = [dl for dl in deep_links if dl.get("uri")]
+        mime_links = [dl for dl in deep_links if not dl.get("uri")]
+        if uri_links:
+            lines.append("\n  Deep Links:\n", style="bold cyan")
+            for dl in uri_links:
+                lines.append("  [★] ", style="bold green")
+                lines.append(dl["uri"] + "\n", style="bright_green")
+                lines.append("      $ " + dl["attack_command"] + "\n", style="dim cyan")
+        if mime_links:
+            lines.append("\n  MIME-Type Intents:\n", style="bold magenta")
+            for dl in mime_links:
+                lines.append("  [✉] ", style="bold magenta")
+                lines.append(f"{dl['action']}  ", style="bright_magenta")
+                lines.append(f"({dl['mime_type']})\n", style="white")
+                lines.append("      $ " + dl["attack_command"] + "\n", style="dim cyan")
+
+    return Panel(
+        lines,
+        title=f"[bold {color}][{label}][/bold {color}]  [white]{escape(entry['name'])}[/white]",
+        border_style=color,
+        padding=(0, 1),
+        expand=True,
+    )
+
+
+def render(result, console, output_path=None):
+    """Print the findings of analyze() to a Rich console."""
+    console.print(Panel(
+        f"[bold white]Package:[/bold white] [cyan]{escape(result['package'])}[/cyan]",
+        title="[bold cyan]AndroidManifestExplorer[/bold cyan]",
+        subtitle=f"[dim]{escape(result.get('_manifest_path', ''))}[/dim]",
+        border_style="cyan",
+        expand=True,
+        padding=(0, 2),
+    ))
+    console.print()
+
+    _render_flags(console, result)
+    _render_permissions(console, result)
+
+    console.print(Rule("[bold green]Attack Surface[/bold green]", style="green"))
+    console.print()
+    for entry in result["attack_surface"]:
+        console.print(_component_panel(entry))
+    if not result["attack_surface"]:
+        console.print("  [dim]No exported components found.[/dim]\n")
+
+    console.print()
+    summary_parts = [
+        f"[bold]{len(result['attack_surface'])}[/bold] component(s) found",
+        f"[bold]{len(result['dangerous_permissions'])}[/bold] dangerous permission(s)",
+    ]
+    if output_path:
+        summary_parts.append(f"output → [cyan]{escape(str(output_path))}[/cyan]")
+    console.print(Rule(f"[dim]{' · '.join(summary_parts)}[/dim]", style="dim"))
+
+
+# --------------------------------------------------------------------------
+# Entry points
+# --------------------------------------------------------------------------
+
+def analyze_manifest(manifest_path, output_path=None, console=None):
+    """Analyze a manifest, print the findings and optionally save them as JSON.
+
+    Returns the result of analyze(). Raises ManifestError if the manifest can't be read.
+    """
+    out = console if console is not None else globals()['console']
+    result = analyze(manifest_path)
+    render(result, out, output_path)
+    if output_path:
+        write_json(result, output_path)
+    return result
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(prog='AndroidManifestExplorer',
+                                     description='AndroidManifestExplorer - Mobile Security Tool')
     parser.add_argument('-f', '--file', required=True, help='Path to AndroidManifest.xml (Decompiled with APKtool/Jadx)')
     parser.add_argument('-o', '--output', help='Save results to a JSON file')
-    args = parser.parse_args()
+    parser.add_argument('--debug', action='store_true', help='Show the full traceback on unexpected errors')
+    parser.add_argument('-V', '--version', action='version', version=f'%(prog)s {__version__}')
+    return parser
 
-    analyze_manifest(args.file, args.output)
+
+def main(argv=None):
+    """Command-line entry point. Returns the exit code."""
+    args = build_parser().parse_args(argv)
+    try:
+        analyze_manifest(args.file, args.output)
+    except ManifestError as e:
+        console.print(f"[bold red][!] Error:[/bold red] {escape(str(e))}")
+        return 1
+    except Exception as e:  # noqa: BLE001 - report anything else cleanly unless --debug
+        if args.debug:
+            raise
+        console.print(f"[bold red][!] Unexpected error:[/bold red] {escape(str(e))}  [dim](run with --debug for the traceback)[/dim]")
+        return 1
+    return 0
+
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

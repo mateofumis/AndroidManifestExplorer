@@ -24,7 +24,7 @@ A high-performance static analysis utility designed to automate the discovery of
 ## **🚀 Installation**
 
 ### Prerequisites
-- Python 3.6+
+- Python 3.9+
 - [apktool](https://apktool.org/) (for decompiling binary XML)
 
 ### **Setup**
@@ -81,6 +81,24 @@ If running the script directly without installation:
 ```bash
 $: python3 AndroidManifestExplorer.py -f output_dir/AndroidManifest.xml
 $: python3 AndroidManifestExplorer.py -f output_dir/AndroidManifest.xml -o output.json
+```
+
+Other options:
+
+| Option | Description |
+|--------|-------------|
+| `-V`, `--version` | Print the version and exit |
+| `--debug` | Show the full traceback if something unexpected fails |
+
+The command exits with status `0` after a scan and `1` if the manifest can't be read.
+
+### **Use it from Python**
+
+```python
+import AndroidManifestExplorer as ame
+
+result = ame.analyze("output_dir/AndroidManifest.xml")   # findings as a dict, nothing printed
+print(len(result["attack_surface"]), "exported components")
 ```
 
 ## **📊 Technical Output Overview**
@@ -286,6 +304,17 @@ When `-o` is provided, findings are saved as structured JSON:
 ### **Preview**
 
 ![Preview Image](https://raw.githubusercontent.com/mateofumis/AndroidManifestExplorer/refs/heads/main/assets/preview.png)
+
+## **🧪 Development**
+
+```bash
+$: pip install -e ".[test]"
+$: pytest
+```
+
+`sample/AndroidManifest.xml` is the reference manifest: the tests check that its output matches `sample/output.json`. When a change alters the output on purpose, regenerate it with `AndroidManifestExplorer -f sample/AndroidManifest.xml -o sample/output.json` and review the diff.
+
+Releases are published to PyPI by GitHub Actions when a `v*` tag matching the version in `AndroidManifestExplorer.py` is pushed.
 
 ## **⚖️  Disclaimer**
 
