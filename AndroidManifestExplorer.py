@@ -32,6 +32,7 @@ console = Console(highlight=False)
 
 ANDROID_NS = '{http://schemas.android.com/apk/res/android}'
 
+# Runtime ("dangerous" protection level) permissions.
 DANGEROUS_PERMISSIONS = {
     'android.permission.READ_CALENDAR':               "Allows reading calendar events and details.",
     'android.permission.WRITE_CALENDAR':              "Allows creating, modifying, or deleting calendar events.",
@@ -48,7 +49,7 @@ DANGEROUS_PERMISSIONS = {
     'android.permission.CALL_PHONE':                  "Allows making phone calls directly.",
     'android.permission.READ_CALL_LOG':               "Allows reading call history logs.",
     'android.permission.WRITE_CALL_LOG':              "Allows writing call history logs.",
-    'android.permission.ADD_VOICEMAIL':               "Allows adding voicemail messages.",
+    'com.android.voicemail.permission.ADD_VOICEMAIL': "Allows adding voicemail messages.",
     'android.permission.USE_SIP':                     "Allows using SIP (Session Initiation Protocol) services.",
     'android.permission.PROCESS_OUTGOING_CALLS':      "Allows intercepting outgoing calls.",
     'android.permission.BODY_SENSORS':                "Allows access to sensor data (heart rate, etc.).",
@@ -59,12 +60,9 @@ DANGEROUS_PERMISSIONS = {
     'android.permission.RECEIVE_MMS':                 "Allows receiving MMS messages.",
     'android.permission.READ_EXTERNAL_STORAGE':       "Allows reading files from external storage.",
     'android.permission.WRITE_EXTERNAL_STORAGE':      "Allows writing files to external storage.",
-    'android.permission.MANAGE_EXTERNAL_STORAGE':     "Allows read and write access to all files within shared storage.",
     'android.permission.READ_MEDIA_IMAGES':           "Allows reading image files from shared storage.",
     'android.permission.READ_MEDIA_VIDEO':            "Allows reading video files from shared storage.",
     'android.permission.READ_MEDIA_AUDIO':            "Allows reading audio files from shared storage.",
-    'android.permission.USE_BIOMETRIC':               "Allows using biometric authentication methods.",
-    'android.permission.USE_FINGERPRINT':             "Allows using fingerprint for authentication.",
     'android.permission.BLUETOOTH_SCAN':              "Allows scanning for Bluetooth devices.",
     'android.permission.BLUETOOTH_CONNECT':           "Allows connecting to Bluetooth devices.",
     'android.permission.UWB_RANGING':                 "Allows ultra-wideband (UWB) distance measurement.",
@@ -72,6 +70,23 @@ DANGEROUS_PERMISSIONS = {
     'android.permission.ACCEPT_HANDOVER':             "Allows accepting call handovers from other apps.",
     'android.permission.ANSWER_PHONE_CALLS':          "Allows programmatically answering incoming calls.",
     'android.permission.READ_MEDIA_VISUAL_USER_SELECTED': "Allows access to user-selected images and videos only.",
+    'android.permission.ACCESS_MEDIA_LOCATION':       "Allows reading locations stored in the user's photos and videos.",
+    'android.permission.BLUETOOTH_ADVERTISE':         "Allows advertising to nearby Bluetooth devices.",
+    'android.permission.NEARBY_WIFI_DEVICES':         "Allows discovering and connecting to nearby Wi-Fi devices.",
+    'android.permission.BODY_SENSORS_BACKGROUND':     "Allows access to body sensor data while the app runs in background.",
+    'android.permission.POST_NOTIFICATIONS':          "Allows posting notifications (Android 13+).",
+}
+
+# Not runtime permissions, but granted through special app access or restricted by
+# Google Play policy, and worth a look in an assessment.
+SPECIAL_PERMISSIONS = {
+    'android.permission.MANAGE_EXTERNAL_STORAGE':     "All-files access to shared storage (special app access).",
+    'android.permission.SYSTEM_ALERT_WINDOW':         "Draw over other apps (overlay and tapjacking attacks).",
+    'android.permission.REQUEST_INSTALL_PACKAGES':    "Ask to install other APKs (sideloading).",
+    'android.permission.WRITE_SETTINGS':              "Modify system settings (special app access).",
+    'android.permission.PACKAGE_USAGE_STATS':         "Read app usage statistics (special app access).",
+    'android.permission.QUERY_ALL_PACKAGES':          "See every installed app (restricted by Google Play policy).",
+    'android.permission.SCHEDULE_EXACT_ALARM':        "Schedule exact alarms (special app access).",
 }
 
 # Component tag -> how to trigger it and how to show it.
@@ -310,13 +325,32 @@ def _app_flags(root, app_tag):
     return flags
 
 
-def _dangerous_permissions(root):
-    found = []
-    for perm_tag in root.findall('uses-permission'):
-        perm_name = get_attr(perm_tag, 'name')
-        if perm_name and perm_name in DANGEROUS_PERMISSIONS:
-            found.append(perm_name)
-    return found
+PERMISSION_TAGS = ('uses-permission', 'uses-permission-sdk-23')
+
+
+def _requested_permissions(root):
+    """Dangerous and special permissions the app requests, and any maxSdkVersion limits.
+
+    Reads <uses-permission> and <uses-permission-sdk-23> in document order.
+    Returns (dangerous, special, max_sdk) where max_sdk maps a permission to its maxSdkVersion.
+    """
+    dangerous, special, max_sdk = [], [], {}
+    for tag in root:
+        if tag.tag not in PERMISSION_TAGS:
+            continue
+        name = get_attr(tag, 'name')
+        if name in DANGEROUS_PERMISSIONS:
+            group = dangerous
+        elif name in SPECIAL_PERMISSIONS:
+            group = special
+        else:
+            continue
+        if name not in group:
+            group.append(name)
+        limit = _sdk_int(get_attr(tag, 'maxSdkVersion'))
+        if limit is not None:
+            max_sdk[name] = max(limit, max_sdk.get(name, limit))
+    return dangerous, special, max_sdk
 
 
 def _provider_commands(authority, package_name):
@@ -451,12 +485,15 @@ def analyze(manifest_path, min_sdk=None, target_sdk=None):
     package_name = root.get('package') or "unknown.package"
     app_tag = root.find('application')
     sdk = read_sdk_levels(root, manifest_path, min_sdk, target_sdk)
+    dangerous, special, max_sdk = _requested_permissions(root)
 
     return {
         "package": package_name,
         "sdk": sdk,
         "app_flags": _app_flags(root, app_tag),
-        "dangerous_permissions": _dangerous_permissions(root),
+        "dangerous_permissions": dangerous,
+        "special_permissions": special,
+        "permission_max_sdk": max_sdk,
         "attack_surface": _attack_surface(app_tag, package_name, sdk),
         "_manifest_path": str(manifest_path),
         "_providers_unknown_export": _providers_with_unknown_export(app_tag, sdk),
@@ -538,18 +575,26 @@ def _render_flags(console, result):
 
 
 def _render_permissions(console, result):
-    perms = result["dangerous_permissions"]
-    if not perms:
-        return
-    console.print(Rule("[bold yellow]Dangerous Permissions[/bold yellow]", style="yellow"))
-    table = Table(box=box.SIMPLE_HEAD, show_header=True, header_style="bold white",
-                  padding=(0, 1), expand=False)
-    table.add_column("#", style="dim", min_width=3)
-    table.add_column("Permission", style="yellow")
-    table.add_column("Description", style="dim")
-    for i, p in enumerate(perms, 1):
-        table.add_row(str(i), p, DANGEROUS_PERMISSIONS.get(p, ""))
-    console.print(table)
+    max_sdk = result.get("permission_max_sdk") or {}
+    groups = (
+        ("Dangerous Permissions", result["dangerous_permissions"], DANGEROUS_PERMISSIONS),
+        ("Special & Sensitive Permissions", result.get("special_permissions") or [], SPECIAL_PERMISSIONS),
+    )
+    for title, perms, descriptions in groups:
+        if not perms:
+            continue
+        console.print(Rule(f"[bold yellow]{title}[/bold yellow]", style="yellow"))
+        table = Table(box=box.SIMPLE_HEAD, show_header=True, header_style="bold white",
+                      padding=(0, 1), expand=False)
+        table.add_column("#", style="dim", min_width=3)
+        table.add_column("Permission", style="yellow")
+        table.add_column("Description", style="dim")
+        for i, p in enumerate(perms, 1):
+            description = escape(descriptions.get(p, ""))
+            if p in max_sdk:
+                description += f"  [cyan](only up to SDK {max_sdk[p]})[/cyan]"
+            table.add_row(str(i), p, description)
+        console.print(table)
 
 
 def _append_permission(lines, permission, inherited):
@@ -682,6 +727,8 @@ def render(result, console, output_path=None):
         f"[bold]{len(result['attack_surface'])}[/bold] component(s) found",
         f"[bold]{len(result['dangerous_permissions'])}[/bold] dangerous permission(s)",
     ]
+    if result.get("special_permissions"):
+        summary_parts.append(f"[bold]{len(result['special_permissions'])}[/bold] special permission(s)")
     if output_path:
         summary_parts.append(f"output → [cyan]{escape(str(output_path))}[/cyan]")
     console.print(Rule(f"[dim]{' · '.join(summary_parts)}[/dim]", style="dim"))

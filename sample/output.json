@@ -21,6 +21,8 @@
     "android.permission.READ_CONTACTS",
     "android.permission.WRITE_EXTERNAL_STORAGE"
   ],
+  "special_permissions": [],
+  "permission_max_sdk": {},
   "attack_surface": [
     {
       "type": "activity",
