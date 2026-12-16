@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Issue #6: path attributes, port, ssp, wildcard hosts and the DEFAULT category. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.app">
+    <application>
+        <!-- BROWSABLE without DEFAULT: implicit intents can't reach it -->
+        <activity android:name=".Wild" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="*.example.com"
+                    android:port="8443" android:pathSuffix=".pdf" />
+                <data android:pathPattern="/files/.*\\.json" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".Links" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="app" android:host="open" android:path="/it's" />
+                <data android:pathAdvancedPattern="/id/[0-9]+" />
+                <data android:pathPrefix="/q?a=1&amp;b=2" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.DIAL" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="tel" android:sspPrefix="+1555" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="image/*" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

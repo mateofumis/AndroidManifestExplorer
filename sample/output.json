@@ -81,13 +81,17 @@
       "deep_links": [
         {
           "uri": "manifestexploitable://open/transfer",
+          "test_uri": "manifestexploitable://open/transfer",
           "action": "android.intent.action.VIEW",
-          "attack_command": "adb shell am start -W -a android.intent.action.VIEW -d 'manifestexploitable://open/transfer' com.manifestexploitable.app"
+          "has_default_category": true,
+          "attack_command": "adb shell \"am start -W -a android.intent.action.VIEW -d 'manifestexploitable://open/transfer' com.manifestexploitable.app\""
         },
         {
           "uri": "https://manifestexploitable.com/account/.*",
+          "test_uri": "https://manifestexploitable.com/account/test",
           "action": "android.intent.action.VIEW",
-          "attack_command": "adb shell am start -W -a android.intent.action.VIEW -d 'https://manifestexploitable.com/account/' com.manifestexploitable.app"
+          "has_default_category": true,
+          "attack_command": "adb shell \"am start -W -a android.intent.action.VIEW -d 'https://manifestexploitable.com/account/test' com.manifestexploitable.app\""
         }
       ]
     },

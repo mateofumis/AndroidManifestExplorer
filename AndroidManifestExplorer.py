@@ -14,8 +14,10 @@ The work is split in three stages so each can be used and tested on its own:
 import argparse
 import json
 import re
+import shlex
 import sys
 import xml.etree.ElementTree as ET
+from itertools import product
 from pathlib import Path
 
 from rich import box
@@ -122,79 +124,184 @@ def resolve_class_name(name, package_name):
     return name
 
 
-def analyze_deep_links(activity_node, package_name):
+PATH_ATTRS = ('path', 'pathPrefix', 'pathPattern', 'pathSuffix', 'pathAdvancedPattern')
+SSP_ATTRS = ('ssp', 'sspPrefix', 'sspPattern', 'sspSuffix', 'sspAdvancedPattern')
+CATEGORY_DEFAULT = 'android.intent.category.DEFAULT'
+
+
+def sample_from_pattern(pattern, advanced=False):
+    """A concrete string matched by an Android pathPattern (or, with advanced, pathAdvancedPattern).
+
+    '.*' becomes 'test', '.' becomes 'a', and a character followed by '*' or '+' is kept once.
+    A backslash makes the next character literal; apktool output often shows it doubled ('\\\\.').
+    Advanced patterns also support '[...]' (first character of the class) and '{n}'.
+    """
+    out = []
+    i, n = 0, len(pattern)
+    while i < n:
+        c = pattern[i]
+        if c == '\\':
+            while i < n and pattern[i] == '\\':
+                i += 1
+            if i < n:
+                out.append(pattern[i])
+                i += 1
+            continue
+        if c == '.':
+            if i + 1 < n and pattern[i + 1] in '*+':
+                out.append('test')
+                i += 2
+            else:
+                out.append('a')
+                i += 1
+            continue
+        if advanced and c == '[':
+            end = pattern.find(']', i + 1)
+            if end != -1:
+                body = pattern[i + 1:end]
+                out.append('a' if not body or body.startswith('^') else body[0])
+                i = end + 1
+                continue
+        if advanced and c == '{':
+            end = pattern.find('}', i + 1)
+            if end != -1:
+                count = _sdk_int(pattern[i + 1:end].split(',')[0])
+                if out and count is not None:
+                    out.append(out.pop() * count)
+                i = end + 1
+                continue
+        if c in '*+':
+            # Quantifier on the previous character, which is already there once.
+            i += 1
+            continue
+        out.append(c)
+        i += 1
+    return ''.join(out)
+
+
+def _sample_host(host):
+    """'*.example.com' -> 'test.example.com'; '*' -> 'example.com'."""
+    if host == '*':
+        return 'example.com'
+    if host.startswith('*'):
+        return 'test' + host[1:]
+    return host
+
+
+def _path_forms(kind, value, is_ssp=False):
+    """(as declared, concrete sample) for one path or ssp attribute."""
+    base = kind[3:].lower() if is_ssp else kind[4:].lower()   # '', 'prefix', 'pattern', 'suffix', 'advancedpattern'
+    if base == 'suffix':
+        display = ('*' if is_ssp or value.startswith('/') else '/*') + value
+        sample = ('test' if is_ssp else '/test') + value
+    elif base == 'pattern':
+        display, sample = value, sample_from_pattern(value)
+    elif base == 'advancedpattern':
+        display, sample = value, sample_from_pattern(value, advanced=True)
+    else:
+        display, sample = value, value
+    if not is_ssp and sample and not sample.startswith('/'):
+        sample = '/' + sample
+    return display, sample
+
+
+def _sq(value):
+    """Single-quote a value for the device shell."""
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def _adb_shell(device_cmd):
+    """Wrap a device command so the host shell passes it to 'adb shell' unchanged."""
+    if any(c in device_cmd for c in '"$`\\'):
+        return "adb shell " + shlex.quote(device_cmd)
+    return f'adb shell "{device_cmd}"'
+
+
+def _am_start(action, target, uri=None, mime=None, explicit=False):
+    parts = ["am start -W -a", action]
+    if uri is not None:
+        parts += ["-d", _sq(uri)]
+    if mime is not None:
+        parts += ["-t", _sq(mime)]
+    parts += ["-n", target] if explicit else [target]
+    return _adb_shell(" ".join(parts))
+
+
+def _dedupe(items):
+    return list(dict.fromkeys(items))
+
+
+def analyze_deep_links(activity_node, package_name, component=None):
+    """Deep links and MIME-type intents an activity accepts, with a command to test each one.
+
+    All <data> elements of an intent filter are combined, as Android does. Test URIs replace
+    wildcards and patterns with concrete values. When the filter lacks the DEFAULT category,
+    implicit intents can't reach it, so the command names the component (if given) explicitly.
+    """
     results = []
 
     for intent in activity_node.findall('intent-filter'):
-        schemes = []
-        hosts = []
-        paths = []
-        mime_types = []
-
         data_tags = intent.findall('data')
         if not data_tags:
             continue
 
+        schemes, authorities, paths, ssps, mime_types = [], [], [], [], []
         for data in data_tags:
-            s = get_attr(data, 'scheme')
-            h = get_attr(data, 'host')
-            p = get_attr(data, 'path') or get_attr(data, 'pathPrefix') or get_attr(data, 'pathPattern')
-            m = get_attr(data, 'mimeType')
+            scheme, host, mime = get_attr(data, 'scheme'), get_attr(data, 'host'), get_attr(data, 'mimeType')
+            if scheme:
+                schemes.append(scheme)
+            if host:   # Android ignores a port without a host
+                authorities.append((host, get_attr(data, 'port')))
+            if mime:
+                mime_types.append(mime)
+            paths += [(a, get_attr(data, a)) for a in PATH_ATTRS if get_attr(data, a)]
+            ssps += [(a, get_attr(data, a)) for a in SSP_ATTRS if get_attr(data, a)]
+        schemes, authorities, paths, ssps, mime_types = map(_dedupe, (schemes, authorities, paths, ssps, mime_types))
 
-            if s: schemes.append(s)
-            if h: hosts.append(h)
-            if p: paths.append(p)
-            if m: mime_types.append(m)
+        actions = [get_attr(a, 'name') for a in intent.findall('action') if get_attr(a, 'name')] \
+            or ['android.intent.action.VIEW']
+        categories = [get_attr(c, 'name') for c in intent.findall('category')]
+        has_default = CATEGORY_DEFAULT in categories
+        explicit = not has_default and component is not None
+        target = f"{package_name}/{component}" if explicit else package_name
 
-        schemes    = list(dict.fromkeys(schemes))
-        hosts      = list(dict.fromkeys(hosts))
-        paths      = list(dict.fromkeys(paths))
-        mime_types = list(dict.fromkeys(mime_types))
+        # (URI as declared, concrete test URI)
+        uris = []
+        for scheme in schemes:
+            for host, port in authorities:
+                port_part = f":{port}" if port else ""
+                shown, test = f"{scheme}://{host}{port_part}", f"{scheme}://{_sample_host(host)}{port_part}"
+                if paths:
+                    for kind, value in paths:
+                        path_shown, path_test = _path_forms(kind, value)
+                        uris.append((shown + path_shown, test + path_test))
+                else:
+                    uris.append((shown, test))
+            for kind, value in ssps:
+                ssp_shown, ssp_test = _path_forms(kind, value, is_ssp=True)
+                uris.append((f"{scheme}:{ssp_shown}", f"{scheme}:{ssp_test}"))
+            if not authorities and not ssps:
+                uris.append((f"{scheme}://", f"{scheme}://"))
+        uris = _dedupe(uris)
 
-        actions = [get_attr(a, 'name') for a in intent.findall('action') if get_attr(a, 'name')]
-        if not actions:
-            actions = ['android.intent.action.VIEW']
-
-        if schemes:
-            for action in actions:
-                for s in schemes:
-                    base_uri = f"{s}://"
-                    if hosts:
-                        for h in hosts:
-                            uri_with_host = f"{base_uri}{h}"
-                            if paths:
-                                for p in paths:
-                                    display_uri = f"{uri_with_host}{p}"
-                                    clean_p = p.replace('.*', '').replace('*', '')
-                                    attack_uri = f"{uri_with_host}{clean_p}"
-                                    if mime_types:
-                                        for m in mime_types:
-                                            attack_cmd = f"adb shell am start -W -a {action} -d '{attack_uri}' -t '{m}' {package_name}"
-                                            results.append({"uri": display_uri, "mime_type": m, "action": action, "attack_command": attack_cmd})
-                                    else:
-                                        attack_cmd = f"adb shell am start -W -a {action} -d '{attack_uri}' {package_name}"
-                                        results.append({"uri": display_uri, "action": action, "attack_command": attack_cmd})
-                            else:
-                                if mime_types:
-                                    for m in mime_types:
-                                        attack_cmd = f"adb shell am start -W -a {action} -d '{uri_with_host}' -t '{m}' {package_name}"
-                                        results.append({"uri": uri_with_host, "mime_type": m, "action": action, "attack_command": attack_cmd})
-                                else:
-                                    attack_cmd = f"adb shell am start -W -a {action} -d '{uri_with_host}' {package_name}"
-                                    results.append({"uri": uri_with_host, "action": action, "attack_command": attack_cmd})
-                    else:
-                        if mime_types:
-                            for m in mime_types:
-                                attack_cmd = f"adb shell am start -W -a {action} -d '{base_uri}' -t '{m}' {package_name}"
-                                results.append({"uri": base_uri, "mime_type": m, "action": action, "attack_command": attack_cmd})
-                        else:
-                            attack_cmd = f"adb shell am start -W -a {action} -d '{base_uri}' {package_name}"
-                            results.append({"uri": base_uri, "action": action, "attack_command": attack_cmd})
+        if uris:
+            for action, (shown, test), mime in product(actions, uris, mime_types or [None]):
+                entry = {"uri": shown, "test_uri": test}
+                if mime is not None:
+                    entry["mime_type"] = mime
+                entry.update({
+                    "action": action,
+                    "has_default_category": has_default,
+                    "attack_command": _am_start(action, target, test, mime, explicit),
+                })
+                results.append(entry)
         elif mime_types:
-            for action in actions:
-                for m in mime_types:
-                    attack_cmd = f"adb shell am start -W -a {action} -t '{m}' {package_name}"
-                    results.append({"mime_type": m, "action": action, "attack_command": attack_cmd})
+            for action, mime in product(actions, mime_types):
+                results.append({
+                    "mime_type": mime, "action": action,
+                    "has_default_category": has_default,
+                    "attack_command": _am_start(action, target, mime=mime, explicit=explicit),
+                })
 
     return results
 
@@ -413,7 +520,7 @@ def _component_entry(comp_type, node, full_name, permission, permission_source, 
             entry["targetActivity"] = resolve_class_name(target_activity, package_name)
 
     if comp_type in ('activity', 'activity-alias') and node.find('intent-filter') is not None:
-        deep_links = analyze_deep_links(node, package_name)
+        deep_links = analyze_deep_links(node, package_name, full_name)
         if deep_links:
             entry["deep_links"] = deep_links
     return entry
@@ -604,6 +711,12 @@ def _append_permission(lines, permission, inherited):
     lines.append("  (check if custom/weak)\n", style="dim")
 
 
+def _append_default_warning(lines, deep_link):
+    if deep_link.get("has_default_category") is False:
+        lines.append("      ! no DEFAULT category: implicit intents (e.g. from a browser) can't reach it; "
+                     "the command below names the component\n", style="yellow")
+
+
 def _component_panel(entry):
     """Rich panel for one exported component."""
     comp_type = entry["type"]
@@ -676,6 +789,7 @@ def _component_panel(entry):
             for dl in uri_links:
                 lines.append("  [★] ", style="bold green")
                 lines.append(dl["uri"] + "\n", style="bright_green")
+                _append_default_warning(lines, dl)
                 lines.append("      $ " + dl["attack_command"] + "\n", style="dim cyan")
         if mime_links:
             lines.append("\n  MIME-Type Intents:\n", style="bold magenta")
@@ -683,6 +797,7 @@ def _component_panel(entry):
                 lines.append("  [✉] ", style="bold magenta")
                 lines.append(f"{dl['action']}  ", style="bright_magenta")
                 lines.append(f"({dl['mime_type']})\n", style="white")
+                _append_default_warning(lines, dl)
                 lines.append("      $ " + dl["attack_command"] + "\n", style="dim cyan")
 
     return Panel(
