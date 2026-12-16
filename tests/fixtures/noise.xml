@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Issue #7: launcher activity, SDK components and filters. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.google.firebase.demoapp">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+    <application>
+        <activity android:name=".JobsActivity" android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <activity android:name=".MainActivity" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".LinkingLauncher" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="demo" android:host="open" />
+            </intent-filter>
+        </activity>
+        <activity-alias android:name=".Alias" android:exported="true" android:targetActivity=".MainActivity" />
+        <service android:name=".OpenService" android:exported="true" />
+        <receiver android:name=".internal.DebugReceiver" android:exported="true" />
+        <provider android:name=".Files" android:exported="true" android:authorities="com.google.firebase.demoapp.files" />
+        <!-- SDK components: hidden unless include_sdk -->
+        <receiver android:name="com.google.firebase.iid.FirebaseInstanceIdReceiver" android:exported="true"
+            android:permission="com.google.android.c2dm.permission.SEND" />
+        <activity android:name="com.facebook.CustomTabActivity" android:exported="true" />
+        <service android:name="androidx.work.impl.background.systemjob.SystemJobService" android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+    </application>
+</manifest>

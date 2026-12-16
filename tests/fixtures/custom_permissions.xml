@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Issue #8: protection levels of the permissions guarding components. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.custom">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="34" />
+
+    <permission android:name="com.example.custom.NORMAL" android:protectionLevel="normal" />
+    <permission android:name="com.example.custom.DEFAULT_LEVEL" />
+    <permission android:name="com.example.custom.SIGNATURE" android:protectionLevel="signature" />
+    <permission android:name="com.example.custom.DANGEROUS" android:protectionLevel="dangerous" />
+    <permission android:name="com.example.custom.HEX_SIGNATURE" android:protectionLevel="0x2" />
+    <permission android:name="com.example.custom.UNUSED" android:protectionLevel="signature|privileged" />
+    <permission-tree android:name="com.example.custom.tree" />
+
+    <application>
+        <activity android:name=".AdminPanelActivity" android:exported="true"
+            android:permission="com.example.custom.NORMAL" />
+        <activity android:name=".DefaultLevel" android:exported="true"
+            android:permission="com.example.custom.DEFAULT_LEVEL" />
+        <service android:name=".SignatureService" android:exported="true"
+            android:permission="com.example.custom.SIGNATURE" />
+        <service android:name=".HexService" android:exported="true"
+            android:permission="com.example.custom.HEX_SIGNATURE" />
+        <receiver android:name=".DangerousReceiver" android:exported="true"
+            android:permission="com.example.custom.DANGEROUS" />
+        <receiver android:name=".SquattedReceiver" android:exported="true"
+            android:permission="com.other.vendor.SHARED" />
+        <receiver android:name=".TreeReceiver" android:exported="true"
+            android:permission="com.example.custom.tree.DYNAMIC" />
+        <service android:name=".JobService" android:exported="true"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
+        <receiver android:name=".PushReceiver" android:exported="true"
+            android:permission="com.google.android.c2dm.permission.SEND" />
+        <receiver android:name=".BootReceiver" android:exported="true"
+            android:permission="android.permission.RECEIVE_BOOT_COMPLETED" />
+        <activity android:name=".CameraGated" android:exported="true"
+            android:permission="android.permission.CAMERA" />
+        <activity android:name=".OverlayGated" android:exported="true"
+            android:permission="android.permission.SYSTEM_ALERT_WINDOW" />
+        <activity android:name=".GmsGated" android:exported="true"
+            android:permission="com.google.android.gms.permission.SOMETHING_NEW" />
+        <!-- Reads need a signature permission, writes only a normal one -->
+        <provider android:name=".MixedProvider" android:exported="true"
+            android:authorities="com.example.custom.mixed"
+            android:readPermission="com.example.custom.SIGNATURE"
+            android:writePermission="com.example.custom.NORMAL" />
+    </application>
+</manifest>
