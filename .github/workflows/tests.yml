@@ -38,6 +38,8 @@ jobs:
           python -c "import json; assert json.load(open('/tmp/out.sarif'))['version'] == '2.1.0'"
           AndroidManifestExplorer tests/fixtures/checks.apk -d tests/fixtures/checks -q -o /tmp/inputs.json
           python -c "import json; assert [r['input']['kind'] for r in json.load(open('/tmp/inputs.json'))] == ['apktool', 'apk']"
+          AndroidManifestExplorer --diff tests/fixtures/diff/old.xml tests/fixtures/diff/new.xml -q -o /tmp/diff.json
+          python -c "import json; assert json.load(open('/tmp/diff.json'))['summary']['components_added'] == 1"
           set +e
           AndroidManifestExplorer -f sample/AndroidManifest.xml -q --fail-on critical
           status=$?

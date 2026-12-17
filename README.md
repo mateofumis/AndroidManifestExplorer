@@ -27,6 +27,9 @@ A high-performance static analysis utility designed to automate the discovery of
 * **Secrets, App Links, Task Hijacking**: Flag API keys and tokens in `<meta-data>`, list the `assetlinks.json` files behind `android:autoVerify`, and report `launchMode`, `taskAffinity` and `allowTaskReparenting` settings open to StrandHogg-style task hijacking.
 * **FileProvider Paths**: Read the FileProvider path files and flag `<root-path>` and whole-directory shares.
 * **Malware Triage**: Point out accessibility services, notification listeners, device admin receivers, SMS receivers, and requests to install packages or draw over other apps.
+* **Intent Extras**: In an apktool folder, read each component's smali for the extras it reads (`getStringExtra`, `getIntExtra`, Bundle getters after `getExtras()`, and the rest), and add them to every command (`--es`, `--ei`, `--ez`...).
+* **Drozer and PoC Apps**: Generate Drozer commands for every component, deep link and provider, and a Kotlin snippet per component for a proof-of-concept app, with the `<queries>` and permissions its manifest needs (including declaring an undeclared permission first, for permission squatting).
+* **Release Diff**: Compare two releases with `--diff old.apk new.apk`: components added to, removed from or changed in the attack surface, deep links, permissions, flags, and new or resolved findings. `--fail-on` then fails only on new findings.
 * **Custom Permission Checks**: Read `<permission>` declarations and resolve the protection level of every permission guarding a component, so a component behind a `normal` permission (which any app can request) is flagged, and a custom permission the app uses but never declares is reported as a permission-squatting risk. System permissions such as `BIND_JOB_SERVICE` are recognized from the levels in the Android reference.
 * **Severity Ranking**: Every finding is `CRITICAL`, `WARN` or `INFO`, and components are sorted by it. The launcher activity and system-protected components are informational, and components of common SDKs (AndroidX, Firebase, Play services, Facebook...) are hidden unless asked for.
 * **CI Reports**: JSON, SARIF (for GitHub code scanning), Markdown and HTML reports, and `--fail-on` to fail a pipeline step on findings of a given severity.
@@ -79,7 +82,17 @@ $: apktool d target_app.apk -o output_dir
 $: AndroidManifestExplorer -d output_dir
 ```
 
-From a folder, the tool also reads `apktool.yml` (SDK levels) and `res/` (the network security config, FileProvider paths, and `@string`/`@bool` values). `-f output_dir/AndroidManifest.xml` does the same.
+From a folder, the tool also reads `apktool.yml` (SDK levels and app version), `res/` (the network security config, FileProvider paths, and `@string`/`@bool` values), and the `smali*` folders, to find the intent extras each component reads. Decode without `-s` to keep the smali. `-f output_dir/AndroidManifest.xml` does the same.
+
+Extras are found where the code reads them with a constant key, in the component's class and its inner classes: a key built at runtime, or read in a helper class or a base class, isn't found. An APK on its own has DEX bytecode, not smali, so extras need an apktool folder.
+
+### **3. Compare two releases**
+
+```bash
+$: AndroidManifestExplorer --diff app-1.4.apk app-1.5.apk
+```
+
+Lists the components added to, removed from or changed in the attack surface (severity, protection, permissions, how it's exported, whether it's enabled), deep links added and removed, requested and declared permissions, app flags and SDK levels, and the findings the new release added or resolved. The two inputs can be of any kind. Filters apply to both, and the report formats work too (`-o diff.json`, `.md`, `.html`; `.sarif` holds the new findings).
 
 Several inputs can be scanned in one run, each with `-f` or `-d` or without an option; a report then holds all of them:
 
@@ -109,7 +122,10 @@ Other options:
 | `PATH ...` | Inputs of either kind without an option |
 | `-o FILE` | Save the report to `FILE`. The format follows `--format`, else the extension (`.json`, `.sarif`, `.md`, `.html`), else JSON. `-o -` writes it to stdout instead of the terminal view |
 | `--format json\|sarif\|md\|html` | Report format. Without `-o`, the report is written to stdout instead of the terminal view |
-| `--fail-on critical\|warn\|info` | Exit with status `3` if a finding has this severity or a higher one |
+| `--fail-on critical\|warn\|info` | Exit with status `3` if a finding has this severity or a higher one (with `--diff`, a finding the new release added) |
+| `--diff OLD NEW` | Compare two releases instead of scanning |
+| `--drozer` | Show Drozer commands in the terminal view (the reports always have them) |
+| `--poc` | Show a Kotlin proof-of-concept snippet per component in the terminal view (the reports always have them) |
 | `-q`, `--quiet` | Don't print the terminal view |
 | `--no-color` | Print the terminal view without colors or styles |
 | `--type TYPE[,TYPE]` | Only show these component types: `activity` (includes `activity-alias`), `activity-alias`, `service`, `receiver`, `provider` |
@@ -147,6 +163,13 @@ jobs:
           sarif_file: manifest.sarif
 ```
 
+To fail a pull request only on what it adds, compare the release build with the last one:
+
+```yaml
+      - name: Compare with the last release
+        run: AndroidManifestExplorer --diff last-release.apk app/build/outputs/apk/release/app-release.apk -o diff.md --fail-on warn
+```
+
 A source manifest doesn't include what libraries merge into it: to check the final one, scan the merged manifest that the build writes under `app/build/intermediates/`, or the apktool output of the release APK.
 
 ### **Use it from Python**
@@ -159,7 +182,7 @@ print(result["summary"])                                  # components shown, fi
 print(ame.format_report(result, "sarif"))                 # or "json", "md", "html"
 ```
 
-`analyze()` reads every kind of input the command line does, and takes the filters as keyword arguments: `types`, `only_unprotected`, `exclude_prefixes` and `include_sdk`. `format_report()` also takes a list of results.
+`analyze()` reads every kind of input the command line does, and takes the filters as keyword arguments: `types`, `only_unprotected`, `exclude_prefixes` and `include_sdk`. `format_report()` also takes a list of results, or the result of `diff_results(old, new)`, which compares two `analyze()` results.
 
 ## **📊 Technical Output Overview**
 
@@ -227,6 +250,8 @@ Components of common SDKs and support libraries are hidden by default, with a co
   - Path traversal tests: `content read` of the app's default SharedPreferences file through `../` segments, and again with them URL-encoded (`..%2F`) for providers that decode the path, such as with `Uri.getLastPathSegment()`
   - Warns if `grantUriPermissions="true"` is set or `<path-permission>` elements are present.
 
+Every panel also lists the **extras** the component reads, when the input is an apktool folder with smali. With `--drozer`, panels show **Drozer** commands: `app.activity.start`, `app.service.start` or `app.broadcast.send` with the component, action, categories and extras, `app.activity.start --data-uri` for deep links (naming the component, since Drozer can't limit an implicit intent to one package), and for providers `app.provider.query` (plain, `--selection "'"` and a `sqlite_master` projection), `app.provider.read` with path traversal, and `scanner.provider.injection` and `scanner.provider.traversal`. With `--poc`, they show a **Kotlin snippet** for a proof-of-concept app: an explicit intent with the action, categories and extras (or a `contentResolver.query()` for a provider), and the lines its manifest needs: `<queries>` for package visibility, and `<uses-permission>` for the permission guarding the component, or a `<permission>` declaration first when the app doesn't declare it.
+
 #### About the `adb` commands
 
 Commands name the component explicitly (`-n`), so they reach it even when no intent filter would match, and add each filter's action (`-a`) and categories (`-c`), since components often check the action they receive. Activity filters with `<data>` get deep link commands instead. Names are quoted for the host shell and the device shell, so class names such as `Outer$Inner` arrive intact.
@@ -234,8 +259,8 @@ Commands name the component explicitly (`-n`), so they reach it even when no int
 Where a command can't work as printed, the panel says why:
 
 * **Protected broadcasts**: only the system may send them; `adb shell` gets a `SecurityException`, so run the command as root (on an emulator, for example). When every action of a receiver is protected, an extra command without an action is printed: it reaches the receiver, but receivers that check the action ignore it.
-* **Services**: from Android 8, `am startservice` fails while the app is in the background; open the app first or use `am start-foreground-service`, after which the app crashes unless the service calls `startForeground()` in time. Services that only allow binding can't be reached from `adb`: bind to them from a test app.
-* **`adb shell` isn't another app.** Commands run as the shell user (uid 2000), which holds many permissions apps can't get, such as `DUMP` and `INTERACT_ACROSS_USERS`, and lacks others. A command that works from `adb` shows the component can be reached, not that another app could reach it: for that, check the component's permission in the panel (who can hold it) or send the intent from a test app. Panels of protected components carry this reminder.
+* **Services**: from Android 8, `am startservice` (and Drozer's `app.service.start`) fails while the app is in the background; open the app first or use `am start-foreground-service`, after which the app crashes unless the service calls `startForeground()` in time. Services that only allow binding can't be reached from `adb`: bind to them from a test app.
+* **`adb shell` isn't another app.** Commands run as the shell user (uid 2000), which holds many permissions apps can't get, such as `DUMP` and `INTERACT_ACROSS_USERS`, and lacks others. A command that works from `adb` shows the component can be reached, not that another app could reach it: for that, check the component's permission in the panel (who can hold it) or send the intent from a test app. Panels of protected components carry this reminder. For a provider behind a permission the shell and Drozer's agent don't hold, the panel also warns that the commands will fail with `Permission Denial` and that Drozer's scanners then report "Not Vulnerable" without having tested anything.
 
 ### **JSON Output Schema**
 
@@ -246,12 +271,17 @@ Where a command can't work as printed, the panel says why:
   "schema_version": 2,
   "tool": {
     "name": "AndroidManifestExplorer",
-    "version": "2.4.0"
+    "version": "3.0.0"
   },
   "package": "com.manifestexploitable.app",
+  "app_version": {
+    "code": null,
+    "name": null
+  },
   "input": {
     "kind": "xml",
-    "resources": false
+    "resources": false,
+    "smali": false
   },
   "sdk": {
     "minSdkVersion": 21,
@@ -277,6 +307,16 @@ Where a command can't work as printed, the panel says why:
   "special_permissions": [],
   "permission_max_sdk": {},
   "permissions": {
+    "requested": [
+      "android.permission.CAMERA",
+      "android.permission.READ_SMS",
+      "android.permission.RECORD_AUDIO",
+      "android.permission.ACCESS_FINE_LOCATION",
+      "android.permission.READ_CONTACTS",
+      "android.permission.WRITE_EXTERNAL_STORAGE",
+      "android.permission.INTERNET",
+      "android.permission.VIBRATE"
+    ],
     "declared": [
       {
         "name": "com.manifestexploitable.app.ACCESS_ACCOUNTS",
@@ -367,7 +407,11 @@ Where a command can't work as printed, the panel says why:
       ],
       "command_notes": [
         "Needs com.manifestexploitable.app.ACCESS_ACCOUNTS. adb shell (uid 2000) holds some permissions apps can't get and lacks others, so the result from adb doesn't show what another app can do."
-      ]
+      ],
+      "drozer_commands": [
+        "run app.activity.start --component com.manifestexploitable.app com.manifestexploitable.app.AdminPanelActivity"
+      ],
+      "poc_kotlin": "// PoC: start com.manifestexploitable.app.AdminPanelActivity from another app. Kotlin, inside an Activity of the PoC app.\n// Imports: android.content.Intent\n// The PoC app's AndroidManifest.xml needs:\n//   <queries><package android:name=\"com.manifestexploitable.app\" /></queries>\n//   <uses-permission android:name=\"com.manifestexploitable.app.ACCESS_ACCOUNTS\" />\nval intent = Intent().apply {\n    setClassName(\"com.manifestexploitable.app\", \"com.manifestexploitable.app.AdminPanelActivity\")\n}\nstartActivity(intent)"
     },
     {
       "type": "provider",
@@ -399,9 +443,18 @@ Where a command can't work as printed, the panel says why:
           "sqli_error_test": "adb shell \"content query --uri content://com.manifestexploitable.app.userdata/ --where \\\"'\\\"\"",
           "sqli_projection_test": "adb shell \"content query --uri content://com.manifestexploitable.app.userdata/ --projection '* FROM sqlite_master--'\"",
           "lfi_test": "adb shell \"content read --uri content://com.manifestexploitable.app.userdata/../../../../../../../../data/data/com.manifestexploitable.app/shared_prefs/com.manifestexploitable.app_preferences.xml\"",
-          "lfi_encoded_test": "adb shell \"content read --uri content://com.manifestexploitable.app.userdata/..%2F..%2F..%2F..%2F..%2F..%2F..%2F..%2Fdata%2Fdata%2Fcom.manifestexploitable.app%2Fshared_prefs%2Fcom.manifestexploitable.app_preferences.xml\""
+          "lfi_encoded_test": "adb shell \"content read --uri content://com.manifestexploitable.app.userdata/..%2F..%2F..%2F..%2F..%2F..%2F..%2F..%2Fdata%2Fdata%2Fcom.manifestexploitable.app%2Fshared_prefs%2Fcom.manifestexploitable.app_preferences.xml\"",
+          "drozer": [
+            "run app.provider.query content://com.manifestexploitable.app.userdata/",
+            "run app.provider.query content://com.manifestexploitable.app.userdata/ --selection \"'\"",
+            "run app.provider.query content://com.manifestexploitable.app.userdata/ --projection \"* FROM sqlite_master--\"",
+            "run app.provider.read content://com.manifestexploitable.app.userdata/../../../../../../../../data/data/com.manifestexploitable.app/shared_prefs/com.manifestexploitable.app_preferences.xml",
+            "run scanner.provider.injection -a content://com.manifestexploitable.app.userdata/",
+            "run scanner.provider.traversal -a content://com.manifestexploitable.app.userdata/"
+          ]
         }
-      ]
+      ],
+      "poc_kotlin": "// PoC: query com.manifestexploitable.app.UserDataProvider from another app. Kotlin, inside an Activity of the PoC app.\n// Imports: android.net.Uri, android.util.Log\n// The PoC app's AndroidManifest.xml needs:\n//   <queries><package android:name=\"com.manifestexploitable.app\" /></queries>\n//   <uses-permission android:name=\"com.manifestexploitable.app.ACCESS_ACCOUNTS\" />\nval uri = Uri.parse(\"content://com.manifestexploitable.app.userdata/\")\ncontentResolver.query(uri, null, null, null, null)?.use { cursor ->\n    while (cursor.moveToNext()) {\n        val row = (0 until cursor.columnCount).joinToString {\n            \"${cursor.getColumnName(it)}=${runCatching { cursor.getString(it) }.getOrNull()}\"\n        }\n        Log.d(\"PoC\", row)\n    }\n}"
     }
   ]
 }
@@ -414,21 +467,29 @@ Fields worth knowing:
 | `schema_version` | Version of this structure: `2` since AndroidManifestExplorer 2.3.0. It changes when a key is renamed, removed or changes type |
 | `summary` | Number of components shown, findings per severity, and components hidden by each filter (`sdk`, `prefix`, `type`, `protected`) |
 | `findings` | One entry per finding, most severe first: `rule_id`, `severity` (`critical`, `warn`, `info`), `message`, what it concerns (a `component` and its `type`, an app `flag`, or a `subject` such as `meta-data <name>` or `@xml/network_security_config`), its `value`, the resource `file` when it comes from one, and the `line` |
+| `permissions.requested` | Every permission the app requests, in manifest order |
 | `permissions.declared` | The app's `<permission>` elements, with `protectionLevel` as written and `protection`, the level it maps to |
 | `permissions.used` | Every permission guarding a component shown: `origin` (`app`, `system` or `undeclared`), level and the components it protects |
-| `input` | The kind of input (`xml`, `apktool`, `binary-xml`, `apk`, `apks`, `xapk`, `bundle`) and whether its resources could be read |
+| `input` | The kind of input (`xml`, `apktool`, `binary-xml`, `apk`, `apks`, `xapk`, `bundle`), and whether its resources and smali could be read |
+| `app_version` | `versionCode` and `versionName`, from the manifest or `apktool.yml` |
 | `sdk` | `minSdkVersion`, `targetSdkVersion` and where they were read from (`uses-sdk`, `apktool.yml`, `command line`) |
 | `special_permissions`, `permission_max_sdk` | Special-access permissions requested, and any `android:maxSdkVersion` limits |
 | `exported_reason` | Why a component is reachable: `explicit`, `intent-filter` or `sdk-default` |
 | `severity`, `protection`, `rule_id`, `message` | The component's risk. `protection` is the weakest permission guarding it: `none`, `normal`, `undeclared`, `dangerous`, `appop` (special access), `unknown` or `signature` |
 | `enabled`, `sdk`, `launcher`, `line` | Whether the component is enabled in the manifest, belongs to a common SDK, or is a launcher activity, and its line in the manifest |
 | `adb_commands`, `command_notes` | Every command that reaches the component, and why some of them may not work as printed. `adb_command` is the first |
+| `extras` | Only with smali: the extras the component reads, each with `name`, `type` (`String`, `int`, `Parcelable`...) and `source` (smali file and line) |
+| `drozer_commands`, `poc_kotlin` | Drozer commands for the component, and the Kotlin PoC snippet. Providers have their Drozer commands in `commands[].drozer`, deep links in `deep_links[].drozer_command` |
 | `permission`, `permission_source` | The enforced permission and whether it is the component's own or inherited from `<application>` |
 | `readPermission`, `writePermission` | Providers only: `null` on one side means any app can read or write |
 | `authorities`, `commands` | Providers only: every authority, with its commands: `adb_command`, `sqli_test`, `sqli_error_test`, `sqli_projection_test`, `lfi_test`, `lfi_encoded_test` (`adb_command`, `sqli_test` and `lfi_test` at the top level repeat the first authority's) |
 | `deep_links[].test_uri` | A concrete URI matching the declared pattern; `uri` is the pattern as declared |
 | `deep_links[].has_default_category` | `false` means implicit intents can't reach the filter, so the command names the component |
 | `deep_links[].auto_verify`, `assetlinks_url` | Whether the filter has `android:autoVerify="true"`, and for its `https` hosts the `assetlinks.json` Android checks |
+
+Additions in 3.0.0, still schema 2: `app_version`, `input.smali`, `permissions.requested`, and on components `extras` (with smali), `drozer_commands`, `poc_kotlin`, `commands[].drozer` and `deep_links[].drozer_command`. Nothing was renamed or removed.
+
+`--diff` writes a different object, with `"kind": "diff"`: `old` and `new` (package and `app_version`), `summary` (counts), `components` (`added`, `removed`, and `changed` with each field's `[old, new]` values), `deep_links`, `permissions` (`requested` and `declared`), `app_flags` and `sdk` (changed values as `[old, new]`), and `findings` (`added` and `removed`, as in a scan).
 
 Additions in 2.4.0, still schema 2: `input`; components' `enabled`, `adb_commands` and `command_notes`; the new provider commands; `auto_verify` and `assetlinks_url` on deep links; findings' `subject`, `value` and `file`. Disabled components are now listed instead of skipped, the commands are quoted for both shells, and severities of some findings follow `targetSdkVersion`, so a finding's `severity` can differ from its rule's default. With several inputs the JSON report is a list of these objects, and the SARIF report has one run with all their results.
 

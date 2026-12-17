@@ -35,7 +35,7 @@ def from_folder():
 
 def test_apk_matches_its_apktool_folder(from_folder):
     result = ame.analyze(APK, include_sdk=True)
-    assert result["input"] == {"kind": "apk", "resources": True}
+    assert result["input"] == {"kind": "apk", "resources": True, "smali": False}
     # The binary manifest keeps <uses-sdk>, which apktool moves to apktool.yml.
     assert result["sdk"] == {"minSdkVersion": 23, "targetSdkVersion": 27, "source": "uses-sdk"}
     assert comparable(result) == from_folder
@@ -43,7 +43,7 @@ def test_apk_matches_its_apktool_folder(from_folder):
 
 def test_folder_input(from_folder):
     result = ame.analyze(FOLDER, include_sdk=True)
-    assert result["input"] == {"kind": "apktool", "resources": True}
+    assert result["input"] == {"kind": "apktool", "resources": True, "smali": False}
     assert result["sdk"]["source"] == "apktool.yml"
 
 
@@ -79,7 +79,7 @@ def test_binary_manifest_file_without_resources(tmp_path):
     manifest = tmp_path / "AndroidManifest.xml"
     manifest.write_bytes(zipfile.ZipFile(APK).read("AndroidManifest.xml"))
     result = ame.to_json(ame.analyze(manifest))
-    assert result["input"] == {"kind": "binary-xml", "resources": False}
+    assert result["input"] == {"kind": "binary-xml", "resources": False, "smali": False}
     assert result["package"] == "com.example.checks"
     # Without resources.arsc references stay as IDs, and the security config can't be read.
     assert result["app_flags"]["networkSecurityConfig"].startswith("@0x7f")
@@ -89,7 +89,7 @@ def test_binary_manifest_file_without_resources(tmp_path):
 def test_unzipped_apk_reads_resources(tmp_path, from_folder):
     zipfile.ZipFile(APK).extractall(tmp_path)
     result = ame.analyze(tmp_path / "AndroidManifest.xml", include_sdk=True)
-    assert result["input"] == {"kind": "binary-xml", "resources": True}
+    assert result["input"] == {"kind": "binary-xml", "resources": True, "smali": False}
     assert comparable(result) == from_folder
 
 

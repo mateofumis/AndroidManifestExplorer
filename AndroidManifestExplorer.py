@@ -17,7 +17,9 @@ import datetime
 import html
 import io
 import json
+import os
 import re
+import shlex
 import struct
 import sys
 import zipfile
@@ -35,7 +37,7 @@ from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
 
-__version__ = "2.4.0"
+__version__ = "3.0.0"
 
 console = Console(highlight=False)
 error_console = Console(stderr=True, highlight=False)
@@ -798,6 +800,22 @@ def _am_start(action, target, uri=None, mime=None, explicit=False):
     return _adb_shell(" ".join(parts))
 
 
+def _drozer_start(action, package_name, component, uri=None, mime=None):
+    """The Drozer command for a deep link or MIME-type intent.
+
+    Drozer can't limit an implicit intent to one package (am start can), so without the
+    component Android may show a chooser or pick another app: the command names it.
+    """
+    parts = ["run app.activity.start --action", _dz(action)]
+    if uri is not None:
+        parts += ["--data-uri", _dz(uri)]
+    if mime is not None:
+        parts += ["--mimetype", _dz(mime)]
+    if component:
+        parts += ["--component", _dz(package_name), _dz(component)]
+    return " ".join(parts)
+
+
 def _dedupe(items):
     return list(dict.fromkeys(items))
 
@@ -872,6 +890,7 @@ def analyze_deep_links(activity_node, package_name, component=None):
                 if verified:
                     entry["assetlinks_url"] = f"https://{verified}/.well-known/assetlinks.json"
                 entry["attack_command"] = _am_start(action, target, test, mime, explicit)
+                entry["drozer_command"] = _drozer_start(action, package_name, component, test, mime)
                 results.append(entry)
         elif mime_types:
             for action, mime in product(actions, mime_types):
@@ -879,6 +898,7 @@ def analyze_deep_links(activity_node, package_name, component=None):
                     "mime_type": mime, "action": action,
                     "has_default_category": has_default,
                     "attack_command": _am_start(action, target, mime=mime, explicit=explicit),
+                    "drozer_command": _drozer_start(action, package_name, component, mime=mime),
                 })
 
     return results
@@ -1483,6 +1503,26 @@ def _requested_permissions(root):
     return dangerous, special, max_sdk
 
 
+def _all_requested_permissions(root):
+    """Every permission the app requests, in document order."""
+    return _dedupe(get_attr(tag, 'name') for tag in root if tag.tag in PERMISSION_TAGS and get_attr(tag, 'name'))
+
+
+def _app_version(root, apktool_yml=None):
+    """versionCode and versionName, from the manifest or (apktool moves them there) apktool.yml."""
+    version = {"code": get_attr(root, 'versionCode'), "name": get_attr(root, 'versionName')}
+    if version["code"] is None and version["name"] is None and apktool_yml is not None:
+        try:
+            text = Path(apktool_yml).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            text = ""
+        for key, field in (("code", "versionCode"), ("name", "versionName")):
+            match = re.search(rf"^\s*{field}:\s*(.+?)\s*$", text, re.M)
+            if match:
+                version[key] = match.group(1).strip("'\"")
+    return version
+
+
 def _declared_permissions(root, lines):
     """The app's <permission> and <permission-tree> elements.
 
@@ -1550,14 +1590,13 @@ COMPONENT_COMMANDS = {'activity': 'am start', 'activity-alias': 'am start',
                       'receiver': 'am broadcast', 'service': 'am startservice'}
 
 
-def _component_commands(comp_type, node, package_name, full_name, permission):
-    """adb commands that reach the component, one per intent filter action, and notes on when they can't work.
+def _command_variants(comp_type, node):
+    """(action, categories) of each intent filter action, or [(None, ())] without any.
 
     Explicit intents skip intent filter matching, but the component's code often checks the
     action, so each action gets its own command. Activity filters with <data> are left to the
     deep link commands.
     """
-    target = _arg(f"{package_name}/{full_name}")
     variants = []
     for intent in node.findall('intent-filter'):
         if comp_type in ('activity', 'activity-alias') and intent.find('data') is not None:
@@ -1565,7 +1604,21 @@ def _component_commands(comp_type, node, package_name, full_name, permission):
         categories = tuple(get_attr(c, 'name') for c in intent.findall('category')
                            if get_attr(c, 'name') and get_attr(c, 'name') != CATEGORY_DEFAULT)
         variants += [(get_attr(a, 'name'), categories) for a in intent.findall('action') if get_attr(a, 'name')]
-    variants = _dedupe(variants) or [(None, ())]
+    return _dedupe(variants) or [(None, ())]
+
+
+def _component_commands(comp_type, node, package_name, full_name, permission, extras=()):
+    """adb commands that reach the component, one per intent filter action, and notes on when they can't work.
+
+    extras are the Intent extras the component reads (from smali): each command sends them.
+    """
+    target = _arg(f"{package_name}/{full_name}")
+    variants = _command_variants(comp_type, node)
+    extra_args = []
+    for extra in extras:
+        am = EXTRA_TYPES.get(extra["type"], (None, None, None))[0]
+        if am:
+            extra_args += [am[0], _arg(extra["name"]), _arg(am[1])]
 
     def command(verb, action, categories):
         parts = [verb, "-n", target]
@@ -1573,7 +1626,7 @@ def _component_commands(comp_type, node, package_name, full_name, permission):
             parts += ["-a", _arg(action)]
         for category in categories:
             parts += ["-c", _arg(category)]
-        return _adb_shell(" ".join(parts))
+        return _adb_shell(" ".join(parts + extra_args))
 
     verb = COMPONENT_COMMANDS[comp_type]
     commands = [command(verb, action, categories) for action, categories in variants]
@@ -1589,15 +1642,331 @@ def _component_commands(comp_type, node, package_name, full_name, permission):
                              "action ignore it.")
     if comp_type == 'service':
         commands += [command('am start-foreground-service', action, categories) for action, categories in variants]
-        notes.append("'am startservice' fails while the app is in the background (Android 8+): open the app first, "
-                     "or use 'am start-foreground-service'. A service that only allows binding needs a client app.")
+        notes.append("'am startservice' and Drozer's app.service.start fail while the app is in the background "
+                     "(Android 8+): open the app first, or use 'am start-foreground-service'. A service that only "
+                     "allows binding needs a client app.")
     if permission:
         notes.append(f"Needs {permission}. adb shell (uid 2000) holds some permissions apps can't get and lacks "
-                     "others, so the result from adb doesn't show what another app can do.")
+                     "others, and Drozer's agent holds only its own, so neither shows what another app can do.")
+    unsent = [f"{e['name']} ({e['type']})" for e in extras if not EXTRA_TYPES.get(e["type"], (None,))[0]]
+    if unsent:
+        notes.append(f"adb can't send these extras: {', '.join(unsent)}. The PoC snippet shows where they go.")
     return commands, notes
 
 
-def _provider_entry(node, full_name, permission, permission_source, package_name):
+# --------------------------------------------------------------------------
+# Intent extras read in smali, Drozer commands and Kotlin proofs of concept
+# --------------------------------------------------------------------------
+
+# Value type of an extra -> (am option, test value), (Drozer --extra type, test value), Kotlin test value.
+# None where that tool can't send the type.
+EXTRA_TYPES = {
+    'String':              (('--es', 'test'),        ('string', 'test'),  '"test"'),
+    'CharSequence':        (('--es', 'test'),        ('string', 'test'),  '"test"'),
+    'int':                 (('--ei', '1'),           ('integer', '1'),    '1'),
+    'boolean':             (('--ez', 'true'),        ('boolean', 'true'), 'true'),
+    'long':                (('--el', '1'),           ('long', '1'),       '1L'),
+    'float':               (('--ef', '1.0'),         ('float', '1.0'),    '1.0f'),
+    'double':              (('--ed', '1.0'),         ('double', '1.0'),   '1.0'),
+    'short':               (None,                    ('short', '1'),      '1.toShort()'),
+    'byte':                (None,                    ('byte', '1'),       '1.toByte()'),
+    'char':                (None,                    ('char', 'a'),       "'a'"),
+    'String[]':            (('--esa', 'test,test2'), None,                'arrayOf("test", "test2")'),
+    'ArrayList<String>':   (('--esal', 'test,test2'), None,               'arrayListOf("test", "test2")'),
+    'int[]':               (('--eia', '1,2'),        None,                'intArrayOf(1, 2)'),
+    'ArrayList<Integer>':  (('--eial', '1,2'),       None,                'arrayListOf(1, 2)'),
+    'long[]':              (('--ela', '1,2'),        None,                'longArrayOf(1L, 2L)'),
+    'float[]':             (('--efa', '1.0,2.0'),    None,                'floatArrayOf(1.0f, 2.0f)'),
+    'double[]':            (('--eda', '1.0,2.0'),    None,                'doubleArrayOf(1.0, 2.0)'),
+    'byte[]':              (None,                    None,                'byteArrayOf(1, 2)'),
+}
+# What Intent.get<X>Extra() and Bundle.get<X>() return, by <X>.
+_GETTER_TYPES = {
+    'String': 'String', 'CharSequence': 'CharSequence', 'Int': 'int', 'Boolean': 'boolean', 'Long': 'long',
+    'Float': 'float', 'Double': 'double', 'Short': 'short', 'Byte': 'byte', 'Char': 'char',
+    'StringArray': 'String[]', 'StringArrayList': 'ArrayList<String>', 'IntArray': 'int[]',
+    'IntegerArrayList': 'ArrayList<Integer>', 'LongArray': 'long[]', 'FloatArray': 'float[]',
+    'DoubleArray': 'double[]', 'ByteArray': 'byte[]', 'Parcelable': 'Parcelable', 'ParcelableArray': 'Parcelable[]',
+    'ParcelableArrayList': 'ArrayList<Parcelable>', 'Serializable': 'Serializable', 'Bundle': 'Bundle',
+    'CharSequenceArray': 'CharSequence[]', 'CharSequenceArrayList': 'ArrayList<CharSequence>',
+}
+_INTENT_CLASSES = ('Landroid/content/Intent;', 'Landroidx/core/content/IntentCompat;')
+_BUNDLE_CLASSES = ('Landroid/os/Bundle;', 'Landroid/os/BaseBundle;', 'Landroidx/core/os/BundleCompat;')
+_SMALI_CONST_STRING = re.compile(r'const-string(?:/jumbo)?\s+([vp]\d+),\s*"((?:[^"\\]|\\.)*)"')
+_SMALI_INVOKE = re.compile(r'invoke-[\w-]+(?:/range)?\s+\{([^}]*)\},\s*(L[^;]+;)->([\w$]+)\(')
+_SMALI_REGISTER = re.compile(r'\b([vp])(\d+)\b')
+# Instructions that don't write their first register.
+_SMALI_NO_WRITE = ('invoke', 'if-', 'goto', 'return', 'throw', 'iput', 'sput', 'aput', 'check-cast', 'monitor',
+                   'packed-switch', 'sparse-switch', 'fill-array-data', 'nop', 'filled-new-array')
+_MAX_SMALI_SIZE = 16 << 20
+_MAX_SMALI_FILES = 256
+
+
+def _smali_string(text):
+    """The value of a smali string literal's body."""
+    def unescape(match):
+        code = match.group(1)
+        if code[0] == 'u' and len(code) == 5:
+            return chr(int(code[1:], 16))
+        return {'n': '\n', 't': '\t', 'r': '\r', 'b': '\b', 'f': '\f', '0': '\0'}.get(code, code)
+    return re.sub(r'\\(u[0-9a-fA-F]{4}|.)', unescape, text)
+
+
+def _smali_registers(spec):
+    """['v0', 'v1'] for '{v0, v1}' or '{v0 .. v1}'."""
+    if '..' in spec:
+        first, last = (part.strip() for part in spec.split('..', 1))
+        if first[:1] == last[:1] and first[1:].isdigit() and last[1:].isdigit():
+            return [f"{first[0]}{i}" for i in range(int(first[1:]), int(last[1:]) + 1)]
+        return [first]
+    return [r.strip() for r in spec.split(',') if r.strip()]
+
+
+def _getter_type(owner, method, reads_extras):
+    """The value type a getter call returns if it reads an extra, else None."""
+    if owner in _INTENT_CLASSES:
+        match = re.fullmatch(r'get(\w+)Extra', method)
+    elif owner in _BUNDLE_CLASSES and reads_extras:
+        match = re.fullmatch(r'get(\w+)', method)
+    else:
+        return None
+    return _GETTER_TYPES.get(match.group(1)) if match else None
+
+
+def _extras_in_method(lines):
+    """(key, value type, line) for each extra a method reads with a constant key.
+
+    Follows const-string values through registers until something else is written to them.
+    Bundle getters count only in methods that call Intent.getExtras(), so saved instance state
+    isn't mistaken for extras.
+    """
+    reads_extras = any('Landroid/content/Intent;->getExtras()' in line for _, line in lines)
+    strings, found = {}, []
+    for number, line in lines:
+        match = _SMALI_CONST_STRING.match(line)
+        if match:
+            strings[match.group(1)] = _smali_string(match.group(2))
+            continue
+        match = _SMALI_INVOKE.match(line)
+        if match:
+            registers = _smali_registers(match.group(1))
+            value_type = _getter_type(match.group(2), match.group(3), reads_extras)
+            if value_type and len(registers) > 1 and registers[1] in strings:
+                found.append((strings[registers[1]], value_type, number))
+            continue
+        opcode = line.split(None, 1)[0]
+        if opcode.startswith(_SMALI_NO_WRITE):
+            continue
+        register = _SMALI_REGISTER.search(line, len(opcode))
+        if register:
+            strings.pop(register.group(), None)
+            if '-wide' in opcode:      # a wide value takes the next register too
+                strings.pop(f"{register.group(1)}{int(register.group(2)) + 1}", None)
+    return found
+
+
+def extras_in_smali(text):
+    """(key, value type, line) of each Intent extra a smali file reads with a constant key."""
+    found, method = [], None
+    for number, line in enumerate(text.splitlines(), 1):
+        line = line.strip()
+        if line.startswith('.method'):
+            method = []
+        elif line == '.end method' and method is not None:
+            found += _extras_in_method(method)
+            method = None
+        elif method is not None and line and line[0] not in '.:#':
+            method.append((number, line))
+    return found
+
+
+class SmaliIndex:
+    """Finds the smali of a class (and of its inner classes) in an apktool folder's smali* folders."""
+
+    def __init__(self, folder):
+        self.folder = Path(folder).resolve()
+        self.dirs = sorted(d for d in self.folder.glob('smali*') if d.is_dir())
+        self._cache = {}
+
+    def __bool__(self):
+        return bool(self.dirs)
+
+    def _files(self, class_name):
+        parts = class_name.split('.')
+        # Class names come from the manifest: keep them inside the smali folders.
+        if any(not p or '/' in p or '\\' in p for p in parts):
+            return []
+        files = []
+        for smali_dir in self.dirs:
+            parent = smali_dir.joinpath(*parts[:-1])
+            if not parent.is_dir() or smali_dir not in parent.resolve().parents and parent.resolve() != smali_dir:
+                continue
+            try:
+                names = os.listdir(parent)
+            except OSError:
+                continue
+            outer = parts[-1] + '.smali'
+            files += [parent / outer] if outer in names else []
+            files += sorted(parent / n for n in names if n.startswith(parts[-1] + '$') and n.endswith('.smali'))
+        return files[:_MAX_SMALI_FILES]
+
+    def extras(self, class_name):
+        """[{name, type, source}] of the extras the class and its inner classes read, in file order."""
+        if class_name not in self._cache:
+            extras, seen = [], set()
+            for path in self._files(class_name):
+                real = path.resolve()
+                if self.folder not in real.parents:
+                    continue       # a link out of the folder
+                try:
+                    if real.stat().st_size > _MAX_SMALI_SIZE:
+                        continue
+                    text = real.read_text(encoding='utf-8', errors='replace')
+                except OSError:
+                    continue
+                where = real.relative_to(self.folder).as_posix()
+                for key, value_type, line in extras_in_smali(text):
+                    if (key, value_type) not in seen:
+                        seen.add((key, value_type))
+                        extras.append({"name": key, "type": value_type, "source": f"{where}:{line}"})
+            self._cache[class_name] = extras
+        return self._cache[class_name]
+
+
+def _dz(value):
+    """A value as one argument of a Drozer console command, which splits with shlex (# starts a comment)."""
+    return value if _PLAIN_ARGUMENT.fullmatch(value) else shlex.quote(value)
+
+
+DROZER_MODULES = {'activity': 'app.activity.start', 'activity-alias': 'app.activity.start',
+                  'service': 'app.service.start', 'receiver': 'app.broadcast.send'}
+
+
+def _drozer_extras(extras):
+    parts = []
+    for extra in extras:
+        drozer = EXTRA_TYPES.get(extra["type"], (None, None, None))[1]
+        if drozer:
+            parts += ["--extra", drozer[0], _dz(extra["name"]), drozer[1]]
+    return parts
+
+
+def _drozer_component_commands(comp_type, variants, package_name, full_name, extras):
+    commands = []
+    for action, categories in variants:
+        parts = ["run", DROZER_MODULES[comp_type], "--component", _dz(package_name), _dz(full_name)]
+        if action:
+            parts += ["--action", _dz(action)]
+        if categories:
+            parts += ["--category"] + [_dz(c) for c in categories]
+        commands.append(" ".join(parts + _drozer_extras(extras)))
+    return commands
+
+
+def _drozer_provider_commands(authority, package_name):
+    uri = f"content://{authority}/"
+    target = f"data/data/{package_name}/shared_prefs/{package_name}_preferences.xml"
+    return [
+        f"run app.provider.query {_dz(uri)}",
+        f"run app.provider.query {_dz(uri)} --selection \"'\"",
+        f"run app.provider.query {_dz(uri)} --projection \"* FROM sqlite_master--\"",
+        f"run app.provider.read {_dz(uri + '../' * 8 + target)}",
+        f"run scanner.provider.injection -a {_dz(uri)}",
+        f"run scanner.provider.traversal -a {_dz(uri)}",
+    ]
+
+
+def _kt(value):
+    """A Kotlin string literal."""
+    escaped = (value.replace('\\', '\\\\').replace('"', '\\"').replace('$', '\\$')
+               .replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t'))
+    return f'"{escaped}"'
+
+
+def _comment(text):
+    """Text for a // comment line: a line break from a crafted name would end the comment and inject code."""
+    return re.sub(r'[\x00-\x1f\x7f\u2028\u2029]', ' ', text)
+
+
+def _xml_attr(value):
+    return html.escape(value, quote=True)
+
+
+def _poc_manifest_lines(package_name, permissions, info):
+    """Lines the PoC app's manifest needs: package visibility, and the permissions it can hold."""
+    lines = [f'<queries><package android:name="{_xml_attr(package_name)}" /></queries>']
+    for permission in _dedupe(p for p in permissions if p):
+        details = info(permission) if info else {"protection": "unknown", "origin": "app"}
+        protection, name = details["protection"], _xml_attr(permission)
+        if protection == 'undeclared':
+            lines.append(f'<permission android:name="{name}" android:protectionLevel="normal" />'
+                         '  <!-- the app doesn\'t declare it: declare it first (permission squatting) -->')
+            lines.append(f'<uses-permission android:name="{name}" />')
+        elif protection == 'signature':
+            who = "the system" if details["origin"] == 'system' else "apps signed with the same key"
+            lines.append(f'<!-- {name}: only {who} can hold it, so this PoC can\'t reach the component -->')
+        else:
+            note = {'dangerous': '  <!-- then grant it at runtime -->',
+                    'appop': '  <!-- then allow it in Settings -->'}.get(protection, '')
+            lines.append(f'<uses-permission android:name="{name}" />{note}')
+    return lines
+
+
+_POC_CALLS = {
+    'activity': ("start", "startActivity(intent)"),
+    'activity-alias': ("start", "startActivity(intent)"),
+    'service': ("start", "startService(intent)  // startForegroundService(intent) if the app is in the background"),
+    'receiver': ("send a broadcast to", "sendBroadcast(intent)"),
+}
+
+
+def _poc_header(verb, full_name, manifest_lines, imports):
+    lines = [f"// PoC: {verb} {_comment(full_name)} from another app. Kotlin, inside an Activity of the PoC app.",
+             f"// Imports: {', '.join(imports)}",
+             "// The PoC app's AndroidManifest.xml needs:"]
+    return lines + [f"//   {_comment(line)}" for line in manifest_lines]
+
+
+def _poc_component(comp_type, package_name, full_name, variants, extras, manifest_lines):
+    verb, call = _POC_CALLS[comp_type]
+    usable = [(a, c) for a, c in variants if not (comp_type == 'receiver' and a in PROTECTED_BROADCASTS)]
+    action, categories = usable[0] if usable else (None, ())
+    lines = _poc_header(verb, full_name, manifest_lines, ["android.content.Intent"])
+    if not usable and variants[0][0]:
+        lines.append(f"// {_comment(variants[0][0])} is a protected broadcast that only the system may send: "
+                     "the intent below has no action.")
+    lines += ["val intent = Intent().apply {", f"    setClassName({_kt(package_name)}, {_kt(full_name)})"]
+    if action:
+        lines.append(f"    action = {_kt(action)}")
+    lines += [f"    addCategory({_kt(c)})" for c in categories]
+    for extra in extras:
+        value = EXTRA_TYPES.get(extra["type"], (None, None, None))[2]
+        if value:
+            lines.append(f"    putExtra({_kt(extra['name'])}, {value})")
+        else:
+            lines.append(f"    // putExtra({_kt(extra['name'])}, ...)  // a {extra['type']}: build one the app accepts")
+    lines += ["}", call]
+    return "\n".join(lines)
+
+
+def _poc_provider(package_name, full_name, authorities, manifest_lines):
+    lines = _poc_header("query", full_name, manifest_lines, ["android.net.Uri", "android.util.Log"])
+    lines += [f"// Other authorities: {_comment(', '.join(authorities[1:]))}"] if len(authorities) > 1 else []
+    lines += [
+        f"val uri = Uri.parse({_kt(f'content://{authorities[0]}/')})",
+        "contentResolver.query(uri, null, null, null, null)?.use { cursor ->",
+        "    while (cursor.moveToNext()) {",
+        "        val row = (0 until cursor.columnCount).joinToString {",
+        "            \"${cursor.getColumnName(it)}=${runCatching { cursor.getString(it) }.getOrNull()}\"",
+        "        }",
+        "        Log.d(\"PoC\", row)",
+        "    }",
+        "}",
+    ]
+    return "\n".join(lines)
+
+
+def _provider_entry(node, full_name, permission, permission_source, package_name, info=None):
     authority = get_attr(node, 'authorities')
     # A provider's read and write permissions fall back to its android:permission,
     # which itself falls back to <application android:permission>.
@@ -1622,7 +1991,8 @@ def _provider_entry(node, full_name, permission, permission_source, package_name
         "grantUriPermissions": _bool(grant_uri),
     }
     authorities = [a.strip() for a in (authority or '').split(';') if a.strip()]
-    commands = [_provider_commands(a, package_name) for a in authorities]
+    commands = [{**_provider_commands(a, package_name), "drozer": _drozer_provider_commands(a, package_name)}
+                for a in authorities]
     entry["authorities"] = authorities
     if commands:
         # The first authority's original three commands stay at the top level for existing JSON consumers.
@@ -1630,11 +2000,24 @@ def _provider_entry(node, full_name, permission, permission_source, package_name
     entry["commands"] = commands
     if path_perms:
         entry["path_permissions"] = path_perms
+    notes = []
+    needed = _dedupe(p for p in (read_permission, write_permission) if p)
+    if needed and authorities:
+        notes.append(f"Needs {' or '.join(needed)}. adb shell and Drozer's agent usually don't hold it, so these "
+                     "commands fail with Permission Denial, and Drozer's scanners then report 'Not Vulnerable' "
+                     "without having tested. A PoC app that requests the permission can, if its level allows "
+                     "(see the PoC snippet).")
+    entry["command_notes"] = notes
+    if authorities:
+        entry["poc_kotlin"] = _poc_provider(package_name, full_name, authorities,
+                                            _poc_manifest_lines(package_name, [read_permission], info))
     return entry
 
 
-def _component_entry(comp_type, node, full_name, permission, permission_source, package_name):
-    commands, notes = _component_commands(comp_type, node, package_name, full_name, permission)
+def _component_entry(comp_type, node, full_name, permission, permission_source, package_name,
+                     extras=None, info=None):
+    commands, notes = _component_commands(comp_type, node, package_name, full_name, permission, extras or ())
+    variants = _command_variants(comp_type, node)
     entry = {
         "type": comp_type, "name": full_name,
         "permission": permission,
@@ -1645,6 +2028,11 @@ def _component_entry(comp_type, node, full_name, permission, permission_source, 
         "adb_commands": commands,
         "command_notes": notes,
     }
+    if extras is not None:      # None: no smali to read them from
+        entry["extras"] = extras
+    entry["drozer_commands"] = _drozer_component_commands(comp_type, variants, package_name, full_name, extras or ())
+    entry["poc_kotlin"] = _poc_component(comp_type, package_name, full_name, variants, extras or (),
+                                         _poc_manifest_lines(package_name, [permission], info))
     if comp_type == 'activity-alias':
         target_activity = get_attr(node, 'targetActivity')
         if target_activity:
@@ -1720,7 +2108,7 @@ def is_sdk_component(name, package_name, prefixes=SDK_PREFIXES):
     return name.startswith(tuple(prefixes)) and not name.startswith(package_name + '.')
 
 
-def _attack_surface(app_tag, package_name, sdk, lines, info):
+def _attack_surface(app_tag, package_name, sdk, lines, info, smali=None):
     surface = []
     if app_tag is None:
         return surface
@@ -1732,9 +2120,15 @@ def _attack_surface(app_tag, package_name, sdk, lines, info):
 
         permission, permission_source = effective_permission(node, app_permission)
         if comp_type == 'provider':
-            entry = _provider_entry(node, full_name, permission, permission_source, package_name)
+            entry = _provider_entry(node, full_name, permission, permission_source, package_name, info)
         else:
-            entry = _component_entry(comp_type, node, full_name, permission, permission_source, package_name)
+            # An alias runs its target activity's code.
+            code = full_name
+            if comp_type == 'activity-alias' and get_attr(node, 'targetActivity'):
+                code = resolve_class_name(get_attr(node, 'targetActivity'), package_name)
+            extras = smali.extras(code) if smali else None
+            entry = _component_entry(comp_type, node, full_name, permission, permission_source, package_name,
+                                     extras, info)
 
         launcher, launcher_only = (_launcher_kind(node) if comp_type in ('activity', 'activity-alias')
                                    else (False, False))
@@ -2224,9 +2618,10 @@ class _TableResources:
 class Source:
     """A manifest ready for analysis: its root element, line numbers, and the resources it points to."""
 
-    def __init__(self, root, lines, path, kind, resources=None, apktool_yml=None, notes=(), closer=None):
+    def __init__(self, root, lines, path, kind, resources=None, apktool_yml=None, notes=(), closer=None, smali=None):
         self.root, self.lines, self.path, self.kind = root, lines, path, kind
         self.resources, self.apktool_yml, self.notes = resources, apktool_yml, list(notes)
+        self.smali = smali
         self._closer = closer
 
     def close(self):
@@ -2432,8 +2827,9 @@ def _load_file(manifest_path, data):
         kind = 'binary-xml'
     else:
         kind = 'apktool' if apktool_yml.is_file() else 'xml'
+    smali = None if binary else SmaliIndex(folder)
     return Source(root, lines, str(manifest_path), kind, resources,
-                  apktool_yml=None if binary else apktool_yml, notes=notes)
+                  apktool_yml=None if binary else apktool_yml, notes=notes, smali=smali or None)
 
 
 def load_manifest(path):
@@ -2507,7 +2903,7 @@ def _analyze_source(source, manifest_path, min_sdk, target_sdk, *, types, only_u
     declared, trees, declared_list = _declared_permissions(root, lines)
     info = _permission_lookup(declared, trees)
 
-    surface = _attack_surface(app_tag, package_name, sdk, lines, info)
+    surface = _attack_surface(app_tag, package_name, sdk, lines, info, source.smali)
     surface, hidden = _filter_surface(surface, types, only_unprotected, exclude_prefixes, include_sdk)
     surface.sort(key=_severity_rank)
 
@@ -2531,13 +2927,15 @@ def _analyze_source(source, manifest_path, min_sdk, target_sdk, *, types, only_u
         "schema_version": SCHEMA_VERSION,
         "tool": {"name": "AndroidManifestExplorer", "version": __version__},
         "package": package_name,
-        "input": {"kind": source.kind, "resources": resources is not None},
+        "app_version": _app_version(root, source.apktool_yml),
+        "input": {"kind": source.kind, "resources": resources is not None, "smali": source.smali is not None},
         "sdk": sdk,
         "app_flags": flags,
         "dangerous_permissions": dangerous,
         "special_permissions": special,
         "permission_max_sdk": max_sdk,
-        "permissions": {"declared": declared_list, "used": _used_permissions(surface, info)},
+        "permissions": {"requested": _all_requested_permissions(root), "declared": declared_list,
+                        "used": _used_permissions(surface, info)},
         "summary": {
             "components": len(surface),
             **{s: sum(1 for f in findings if f["severity"] == s) for s in SEVERITIES},
@@ -2551,6 +2949,108 @@ def _analyze_source(source, manifest_path, min_sdk, target_sdk, *, types, only_u
         "_notes": source.notes,
         "_providers_unknown_export": _providers_with_unknown_export(app_tag, sdk),
     }
+
+
+# --------------------------------------------------------------------------
+# Release diff
+# --------------------------------------------------------------------------
+
+# Component fields compared between releases.
+DIFF_FIELDS = ("severity", "protection", "permission", "readPermission", "writePermission",
+               "exported_reason", "enabled")
+
+
+def _finding_key(finding):
+    """What identifies a finding across releases: its rule and what it concerns (not its line or wording)."""
+    where = finding.get("component") or finding.get("flag") or finding.get("subject") or ""
+    value = finding.get("value") if "subject" in finding else None
+    return (finding["rule_id"], where, json.dumps(value, sort_keys=True))
+
+
+def _brief(entry):
+    return {k: entry.get(k) for k in ("type", "name", "severity", "rule_id", "message", "protection",
+                                        "exported_reason")}
+
+
+def _added_removed(old, new):
+    return {"added": [x for x in new if x not in old], "removed": [x for x in old if x not in new]}
+
+
+def diff_results(old, new):
+    """What changed from an older release's analyze() result to a newer one's.
+
+    Components are compared by class name, deep links by component and URI, findings by rule and
+    what they concern. Returns a dict that format_report() and render_diff() take.
+    """
+    old_surface = {e["name"]: e for e in old["attack_surface"]}
+    new_surface = {e["name"]: e for e in new["attack_surface"]}
+    changed = []
+    for name, entry in new_surface.items():
+        if name in old_surface:
+            changes = {f: [old_surface[name].get(f), entry.get(f)] for f in DIFF_FIELDS
+                       if old_surface[name].get(f) != entry.get(f)}
+            if changes:
+                changed.append({**_brief(entry), "changes": changes})
+
+    def links(result):
+        return [{"component": e["name"], "uri": d["uri"]} for e in result["attack_surface"]
+                for d in e.get("deep_links", []) if d.get("uri")]
+
+    def permissions(result, key):
+        return (result.get("permissions") or {}).get(key, [])
+
+    old_declared = {d["name"]: d["protectionLevel"] for d in permissions(old, "declared")}
+    new_declared = {d["name"]: d["protectionLevel"] for d in permissions(new, "declared")}
+    old_findings = {_finding_key(f): f for f in old["findings"]}
+    new_findings = {_finding_key(f): f for f in new["findings"]}
+    added_findings = [f for k, f in new_findings.items() if k not in old_findings]
+    flags = {k: [old["app_flags"].get(k), new["app_flags"].get(k)]
+             for k in _dedupe(list(old["app_flags"]) + list(new["app_flags"]))
+             if old["app_flags"].get(k) != new["app_flags"].get(k)}
+    sdk = {k: [old["sdk"].get(k), new["sdk"].get(k)] for k in ("minSdkVersion", "targetSdkVersion")
+           if old["sdk"].get(k) != new["sdk"].get(k)}
+
+    components = {
+        "added": sorted((_brief(e) for n, e in new_surface.items() if n not in old_surface), key=_severity_rank),
+        "removed": sorted((_brief(e) for n, e in old_surface.items() if n not in new_surface), key=_severity_rank),
+        "changed": sorted(changed, key=_severity_rank),
+    }
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "tool": {"name": "AndroidManifestExplorer", "version": __version__},
+        "kind": "diff",
+        "old": {"package": old["package"], "app_version": old.get("app_version")},
+        "new": {"package": new["package"], "app_version": new.get("app_version")},
+        "summary": {
+            "components_added": len(components["added"]),
+            "components_removed": len(components["removed"]),
+            "components_changed": len(components["changed"]),
+            "findings_added": {s: sum(1 for f in added_findings if f["severity"] == s) for s in SEVERITIES},
+            "findings_removed": len(old_findings) - len(set(old_findings) & set(new_findings)),
+        },
+        "components": components,
+        "deep_links": _added_removed(links(old), links(new)),
+        "permissions": {
+            "requested": _added_removed(permissions(old, "requested"), permissions(new, "requested")),
+            "declared": {
+                "added": [{"name": n, "protectionLevel": lvl} for n, lvl in new_declared.items() if n not in old_declared],
+                "removed": [{"name": n, "protectionLevel": lvl} for n, lvl in old_declared.items() if n not in new_declared],
+                "changed": [{"name": n, "protectionLevel": [old_declared[n], lvl]} for n, lvl in new_declared.items()
+                            if n in old_declared and old_declared[n] != lvl],
+            },
+        },
+        "app_flags": flags,
+        "sdk": sdk,
+        "findings": {"added": sorted(added_findings, key=_severity_rank),
+                     "removed": [f for k, f in old_findings.items() if k not in new_findings]},
+        "_manifest_path": new.get("_manifest_path"),
+        "_source": new.get("_source"),
+        "_old_source": old.get("_source"),
+    }
+
+
+def is_diff(result):
+    return isinstance(result, dict) and result.get("kind") == "diff"
 
 
 # --------------------------------------------------------------------------
@@ -2611,8 +3111,11 @@ def _results(result):
 def to_sarif(result):
     """The findings as a SARIF 2.1.0 log, for GitHub code scanning and other SARIF viewers.
 
-    result can be a list of results (several inputs): their findings go in one run.
+    result can be a list of results (several inputs): their findings go in one run. For a release
+    diff, the results are the findings the new release added.
     """
+    if is_diff(result):
+        result = {"findings": result["findings"]["added"], "_manifest_path": result.get("_manifest_path")}
     rule_ids = list(RULES)
     rules = []
     for rule_id in rule_ids:
@@ -2686,6 +3189,8 @@ def to_markdown(result):
     """The findings as a Markdown report; a list of results gives one report after another."""
     if isinstance(result, list):
         return "\n---\n\n".join(to_markdown(r) for r in result)
+    if is_diff(result):
+        return _diff_markdown(result)
     summary = result["summary"]
     kind = (result.get("input") or {}).get("kind", "xml")
     out = [
@@ -2751,12 +3256,74 @@ def to_markdown(result):
                     out.append(f"- **Deep link:** `{dl['uri']}`")
                 if dl.get("assetlinks_url"):
                     out.append(f"  - App Link: check `{dl['assetlinks_url']}`")
+        if entry.get("extras"):
+            out.append("- **Extras:** " + ", ".join(f"`{_md(e['name'])}` ({_md(e['type'])})" for e in entry["extras"]))
         for note in entry.get("command_notes", []):
             out.append(f"- **Note:** {_md(note)}")
         if commands:
             out += ["", "```bash", *commands, "```"]
+        drozer = entry.get("drozer_commands", []) + [c for cmds in entry.get("commands", []) for c in cmds.get("drozer", [])]
+        drozer += [dl["drozer_command"] for dl in entry.get("deep_links", []) if dl.get("drozer_command")]
+        if drozer:
+            out += ["", "Drozer:", "", "```text", *drozer, "```"]
+        if entry.get("poc_kotlin"):
+            out += ["", "<details><summary>Kotlin PoC</summary>", "", "```kotlin", entry["poc_kotlin"], "```",
+                    "", "</details>"]
     if not result["attack_surface"]:
         out += ["", "No exported components found."]
+    return "\n".join(out) + "\n"
+
+
+def _diff_markdown(diff):
+    """A release diff as a Markdown report."""
+    def release(side):
+        version = _version_text(diff[side].get("app_version"))
+        return f"`{diff[side]['package']}`" + (f" {version}" if version else "")
+    summary = diff["summary"]
+    added = summary["findings_added"]
+    out = [
+        "# AndroidManifestExplorer release diff",
+        "",
+        f"- **Old:** {release('old')} (`{diff.get('_old_source') or ''}`)",
+        f"- **New:** {release('new')} (`{diff.get('_source') or ''}`)",
+        f"- **Tool:** AndroidManifestExplorer {__version__}",
+        "",
+        f"**{summary['components_added']}** component(s) added · **{summary['components_removed']}** removed · "
+        f"**{summary['components_changed']}** changed · new findings: **{added['critical']}** critical · "
+        f"**{added['warn']}** warn · **{added['info']}** info · **{summary['findings_removed']}** resolved",
+        "",
+        "## Attack surface changes",
+        "",
+    ]
+    components = diff["components"]
+    if any(components.values()):
+        out += ["| Change | Severity | Component | Detail |", "|---|---|---|---|"]
+        for e in components["added"]:
+            out.append(f"| added | {e['severity'].upper()} | `{_md(e['name'])}` | {_md(e['message'] or '')} |")
+        for e in components["changed"]:
+            detail = "; ".join(_change_text(f, *v) for f, v in e["changes"].items())
+            out.append(f"| changed | {e['severity'].upper()} | `{_md(e['name'])}` | {_md(detail)} |")
+        for e in components["removed"]:
+            out.append(f"| removed | {e['severity'].upper()} | `{_md(e['name'])}` | no longer in the attack surface |")
+    else:
+        out.append("No changes to the exported components.")
+    for title, key in (("New findings", "added"), ("Resolved findings", "removed")):
+        findings = diff["findings"][key]
+        if findings:
+            out += ["", f"## {title}", "", "| Severity | Rule | Where | Message |", "|---|---|---|---|"]
+            out += [f"| {f['severity'].upper()} | {f['rule_id']} | `{_md(_finding_where(f))}` | {_md(f['message'])} |"
+                    for f in findings]
+    changes = [f"- Deep link added: `{_md(l['uri'])}` ({_md(l['component'])})" for l in diff["deep_links"]["added"]]
+    changes += [f"- Deep link removed: `{_md(l['uri'])}` ({_md(l['component'])})" for l in diff["deep_links"]["removed"]]
+    changes += [f"- Permission requested: `{p}`" for p in diff["permissions"]["requested"]["added"]]
+    changes += [f"- Permission no longer requested: `{p}`" for p in diff["permissions"]["requested"]["removed"]]
+    declared = diff["permissions"]["declared"]
+    changes += [f"- Permission declared: `{d['name']}` ({d['protectionLevel']})" for d in declared["added"]]
+    changes += [f"- Permission no longer declared: `{d['name']}`" for d in declared["removed"]]
+    changes += [f"- `{d['name']}`: " + _change_text("protectionLevel", *d["protectionLevel"]) for d in declared["changed"]]
+    changes += ["- " + _change_text(k, *v) for k, v in list(diff["app_flags"].items()) + list(diff["sdk"].items())]
+    if changes:
+        out += ["", "## Other changes", ""] + changes
     return "\n".join(out) + "\n"
 
 
@@ -2798,12 +3365,16 @@ def to_html(result, width=140):
     from rich.terminal_theme import MONOKAI
     recorder = Console(record=True, width=width, file=io.StringIO(), highlight=False,
                        color_system="truecolor", force_terminal=True)
-    for i, one in enumerate(_results(result)):
-        if i:
-            recorder.print()
-        render(one, recorder)
+    if is_diff(result):
+        render_diff(result, recorder)
+        packages = f"{result['old']['package']} → {result['new']['package']}"
+    else:
+        for i, one in enumerate(_results(result)):
+            if i:
+                recorder.print()
+            render(one, recorder)
+        packages = ", ".join(r["package"] for r in _results(result))
     page = recorder.export_html(theme=MONOKAI, code_format=_HTML_PAGE, inline_styles=True)
-    packages = ", ".join(r["package"] for r in _results(result))
     return page.replace("@@TITLE@@", html.escape(f"AndroidManifestExplorer: {packages}"))
 
 
@@ -3012,8 +3583,29 @@ def _append_command(lines, command, label=None, indent="  "):
         lines.append(f"[{label}]\n", style="dim yellow")
 
 
-def _component_panel(entry, infos=None, extra=()):
-    """Rich panel for one exported component; extra are other findings about it."""
+def _append_drozer(lines, command, indent="  "):
+    lines.append(f"{indent}dz> " + command + "\n", style="dim magenta")
+
+
+def _append_extras(lines, extras):
+    if extras:
+        shown = ", ".join(f"{e['name']} ({e['type']})" for e in extras)
+        lines.append("  Extras      : ", style="dim")
+        lines.append(shown + "\n", style="cyan")
+
+
+def _append_poc(lines, entry):
+    if entry.get("poc_kotlin"):
+        lines.append("\n  PoC (Kotlin):\n", style="bold green")
+        for line in entry["poc_kotlin"].splitlines():
+            lines.append("    " + line + "\n", style="green" if not line.startswith("//") else "dim green")
+
+
+def _component_panel(entry, infos=None, extra=(), show=()):
+    """Rich panel for one exported component; extra are other findings about it.
+
+    show can hold 'drozer' and 'poc' to add Drozer commands and the Kotlin PoC snippet.
+    """
     infos = infos or {}
     comp_type = entry["type"]
     info = COMPONENTS[comp_type]
@@ -3062,6 +3654,7 @@ def _component_panel(entry, infos=None, extra=()):
         else:
             lines.append("NONE  ", style="bold red")
             lines.append("(High Risk)\n", style="red")
+    _append_extras(lines, entry.get("extras"))
 
     if comp_type == 'provider':
         if entry.get("grantUriPermissions") is True:
@@ -3083,6 +3676,11 @@ def _component_panel(entry, infos=None, extra=()):
             for key, command_label in PROVIDER_COMMANDS:
                 if key in cmds:
                     _append_command(lines, cmds[key], command_label)
+            if 'drozer' in show:
+                for command in cmds.get("drozer", []):
+                    _append_drozer(lines, command)
+        for note in entry.get("command_notes", []):
+            lines.append("  ! " + note + "\n", style="yellow")
     else:
         lines.append("\n")
         if entry.get("targetActivity"):
@@ -3090,6 +3688,9 @@ def _component_panel(entry, infos=None, extra=()):
             lines.append(entry["targetActivity"] + "\n", style="yellow")
         for command in entry.get("adb_commands") or [entry["adb_command"]]:
             _append_command(lines, command)
+        if 'drozer' in show:
+            for command in entry.get("drozer_commands", []):
+                _append_drozer(lines, command)
         for note in entry.get("command_notes", []):
             lines.append("  ! " + note + "\n", style="yellow")
 
@@ -3105,6 +3706,8 @@ def _component_panel(entry, infos=None, extra=()):
                     lines.append("App Link: check " + dl["assetlinks_url"] + "\n", style="cyan")
                 _append_default_warning(lines, dl)
                 _append_command(lines, dl["attack_command"], indent="      ")
+                if 'drozer' in show and dl.get("drozer_command"):
+                    _append_drozer(lines, dl["drozer_command"], indent="      ")
         if mime_links:
             lines.append("\n  MIME-Type Intents:\n", style="bold magenta")
             for dl in mime_links:
@@ -3113,6 +3716,11 @@ def _component_panel(entry, infos=None, extra=()):
                 lines.append(f"({dl['mime_type']})\n", style="white")
                 _append_default_warning(lines, dl)
                 _append_command(lines, dl["attack_command"], indent="      ")
+                if 'drozer' in show and dl.get("drozer_command"):
+                    _append_drozer(lines, dl["drozer_command"], indent="      ")
+
+    if 'poc' in show:
+        _append_poc(lines, entry)
 
     title = f"[bold {color}][{label}][/bold {color}]  [white]{escape(entry['name'])}[/white]"
     if severity:
@@ -3136,15 +3744,29 @@ SCOPE_NOTE = ("Note: AndroidManifestExplorer maps the attack surface. Its findin
               "observations that need further validation, not confirmed vulnerabilities.")
 
 
-def render(result, console, output_path=None):
+def _version_text(version):
+    """'1.2.0 (code 12)', or '' when the manifest has no version."""
+    if not version or (version.get("name") is None and version.get("code") is None):
+        return ""
+    name, code = version.get("name"), version.get("code")
+    return f"{name} (code {code})" if name is not None and code is not None else str(name if name is not None else f"code {code}")
+
+
+def render(result, console, output_path=None, show=()):
     """Print the findings of analyze() to a Rich console."""
-    kind = (result.get("input") or {}).get("kind", "xml")
+    source = result.get("input") or {}
+    kind = source.get("kind", "xml")
     source_line = ""
     if kind != 'xml':
-        resources = "with resources" if (result.get("input") or {}).get("resources") else "no resources"
-        source_line = f"\n[bold white]Input  :[/bold white] {escape(SOURCE_KINDS.get(kind, kind))} [dim]({resources})[/dim]"
+        parts = ["with resources" if source.get("resources") else "no resources"]
+        if source.get("smali"):
+            parts.append("smali")
+        source_line = (f"\n[bold white]Input  :[/bold white] {escape(SOURCE_KINDS.get(kind, kind))} "
+                       f"[dim]({', '.join(parts)})[/dim]")
+    version = _version_text(result.get("app_version"))
+    version_line = f"\n[bold white]Version:[/bold white] {escape(version)}" if version else ""
     console.print(Panel(
-        f"[bold white]Package:[/bold white] [cyan]{escape(result['package'])}[/cyan]\n"
+        f"[bold white]Package:[/bold white] [cyan]{escape(result['package'])}[/cyan]{version_line}\n"
         f"[bold white]SDK    :[/bold white] {_sdk_summary(result.get('sdk') or {})}{source_line}",
         title="[bold cyan]AndroidManifestExplorer[/bold cyan]",
         subtitle=f"[dim]{escape(result.get('_source') or result.get('_manifest_path', ''))}[/dim]",
@@ -3170,7 +3792,7 @@ def render(result, console, output_path=None):
     infos = {p["name"]: p for p in (result.get("permissions") or {}).get("used", [])}
     extra = _panel_findings(result)
     for entry in result["attack_surface"]:
-        console.print(_component_panel(entry, infos, extra.get(entry["name"], ())))
+        console.print(_component_panel(entry, infos, extra.get(entry["name"], ()), show))
     if not result["attack_surface"]:
         console.print("  [dim]No exported components found.[/dim]\n")
     summary = result.get("summary") or {}
@@ -3189,6 +3811,106 @@ def render(result, console, output_path=None):
     if output_path:
         summary_parts.append(f"output → [cyan]{escape(str(output_path))}[/cyan]")
     console.print(Rule(f"[dim]{' · '.join(summary_parts)}[/dim]", style="dim"))
+    console.print(f"[dim]{escape(SCOPE_NOTE)}[/dim]")
+
+
+def _change_text(field, old, new):
+    def show(value):
+        return "none" if value is None else _flag_text(value)
+    return f"{field} {show(old)} → {show(new)}"
+
+
+def render_diff(diff, console):
+    """Print a diff_results() result to a Rich console."""
+    def release(side):
+        info = diff[side]
+        version = _version_text(info.get("app_version"))
+        return f"[cyan]{escape(info['package'])}[/cyan]" + (f"  {escape(version)}" if version else "")
+    old_path, new_path = diff.get("_old_source") or "", diff.get("_source") or ""
+    console.print(Panel(
+        f"[bold white]Old:[/bold white] {release('old')}  [dim]{escape(old_path)}[/dim]\n"
+        f"[bold white]New:[/bold white] {release('new')}  [dim]{escape(new_path)}[/dim]",
+        title="[bold cyan]AndroidManifestExplorer · release diff[/bold cyan]",
+        border_style="cyan", expand=True, padding=(0, 2)))
+    if diff["old"]["package"] != diff["new"]["package"]:
+        console.print("  [yellow]Note:[/yellow] the two inputs are different packages.\n")
+
+    def table(*columns):
+        t = Table(box=box.SIMPLE_HEAD, show_header=True, header_style="bold white", padding=(0, 1), expand=False)
+        for name in columns:
+            t.add_column(name, overflow="fold")
+        return t
+
+    components = diff["components"]
+    console.print(Rule("[bold green]Attack Surface Changes[/bold green]", style="green"))
+    if any(components.values()):
+        t = table("Change", "Severity", "Type", "Component", "Detail")
+        for e in components["added"]:
+            t.add_row("[bold red]+ added[/bold red]", _severity_badge(e["severity"]), COMPONENTS[e["type"]]["label"],
+                      escape(e["name"]), escape(e["message"] or ""))
+        for e in components["changed"]:
+            detail = "; ".join(_change_text(f, *v) for f, v in e["changes"].items())
+            t.add_row("[bold yellow]~ changed[/bold yellow]", _severity_badge(e["severity"]),
+                      COMPONENTS[e["type"]]["label"], escape(e["name"]), escape(detail))
+        for e in components["removed"]:
+            t.add_row("[bold green]- removed[/bold green]", _severity_badge(e["severity"]),
+                      COMPONENTS[e["type"]]["label"], escape(e["name"]), "no longer in the attack surface")
+        console.print(t)
+    else:
+        console.print("  [dim]No changes to the exported components.[/dim]\n")
+
+    surface_rules = {(e["name"], e["rule_id"]) for e in components["added"] + components["changed"]}
+    new_findings = [f for f in diff["findings"]["added"]
+                    if (f.get("component"), f["rule_id"]) not in surface_rules]
+    if new_findings:
+        console.print(Rule("[bold red]New Findings[/bold red]", style="red"))
+        t = table("Severity", "Rule", "Where", "Note")
+        for f in new_findings:
+            t.add_row(_severity_badge(f["severity"]), f["rule_id"], escape(_finding_where(f)), escape(f["message"]))
+        console.print(t)
+    if diff["findings"]["removed"]:
+        console.print(Rule("[bold green]Resolved Findings[/bold green]", style="green"))
+        t = table("Severity", "Rule", "Where")
+        for f in diff["findings"]["removed"]:
+            t.add_row(_severity_badge(f["severity"]), f["rule_id"], escape(_finding_where(f)))
+        console.print(t)
+
+    other = table("Change", "What", "Detail")
+    for link in diff["deep_links"]["added"]:
+        other.add_row("[bold red]+[/bold red]", "deep link", escape(f"{link['uri']}  ({link['component']})"))
+    for link in diff["deep_links"]["removed"]:
+        other.add_row("[bold green]-[/bold green]", "deep link", escape(f"{link['uri']}  ({link['component']})"))
+    requested = diff["permissions"]["requested"]
+    for name in requested["added"]:
+        other.add_row("[bold red]+[/bold red]", "uses-permission", escape(name))
+    for name in requested["removed"]:
+        other.add_row("[bold green]-[/bold green]", "uses-permission", escape(name))
+    declared = diff["permissions"]["declared"]
+    for d in declared["added"]:
+        other.add_row("[bold red]+[/bold red]", "permission", escape(f"{d['name']} ({d['protectionLevel']})"))
+    for d in declared["removed"]:
+        other.add_row("[bold green]-[/bold green]", "permission", escape(f"{d['name']} ({d['protectionLevel']})"))
+    for d in declared["changed"]:
+        other.add_row("[bold yellow]~[/bold yellow]", "permission",
+                      escape(f"{d['name']}: " + _change_text("protectionLevel", *d["protectionLevel"])))
+    for flag, values in diff["app_flags"].items():
+        other.add_row("[bold yellow]~[/bold yellow]", "app flag", escape(_change_text(flag, *values)))
+    for key, values in diff["sdk"].items():
+        other.add_row("[bold yellow]~[/bold yellow]", "SDK", escape(_change_text(key, *values)))
+    if other.row_count:
+        console.print(Rule("[bold cyan]Other Changes[/bold cyan]", style="cyan"))
+        console.print(other)
+
+    summary = diff["summary"]
+    added = summary["findings_added"]
+    parts = [f"[bold]{summary['components_added']}[/bold] component(s) added",
+             f"[bold]{summary['components_removed']}[/bold] removed",
+             f"[bold]{summary['components_changed']}[/bold] changed",
+             "new findings: " + " · ".join(f"[bold {SEVERITY_STYLE[s]}]{added[s]}[/bold {SEVERITY_STYLE[s]}] {s}"
+                                           for s in SEVERITIES),
+             f"[bold]{summary['findings_removed']}[/bold] resolved"]
+    console.print()
+    console.print(Rule(f"[dim]{' · '.join(parts)}[/dim]", style="dim"))
     console.print(f"[dim]{escape(SCOPE_NOTE)}[/dim]")
 
 
@@ -3244,7 +3966,14 @@ def build_parser():
     report.add_argument('-q', '--quiet', action='store_true', help="Don't print the terminal view")
     report.add_argument('--no-color', action='store_true', help='Print the terminal view without colors or styles')
     report.add_argument('--fail-on', choices=SEVERITIES, metavar='{critical,warn,info}',
-                        help=f'Exit with status {EXIT_FINDINGS} if a finding has this severity or a higher one')
+                        help=f'Exit with status {EXIT_FINDINGS} if a finding has this severity or a higher one '
+                             '(with --diff: a finding the new release added)')
+    report.add_argument('--drozer', action='store_true', help='Show Drozer commands in the terminal view')
+    report.add_argument('--poc', action='store_true', help='Show a Kotlin proof-of-concept snippet per component')
+
+    parser.add_argument('--diff', nargs=2, metavar=('OLD', 'NEW'),
+                        help='Compare two releases (any kind of input): components, deep links, permissions '
+                             'and findings added, removed or changed')
 
     filters = parser.add_argument_group('filters')
     filters.add_argument('--type', dest='types', action='append', type=_type_list, metavar='TYPE[,TYPE]',
@@ -3265,6 +3994,44 @@ def build_parser():
     return parser
 
 
+def _filters(args):
+    return dict(types=[t for group in args.types or [] for t in group], only_unprotected=args.only_unprotected,
+                exclude_prefixes=args.exclude_prefix, include_sdk=args.include_sdk)
+
+
+def _main_diff(args, to_stdout, fmt, term):
+    """--diff OLD NEW: compare two releases. Returns the exit code."""
+    try:
+        old, new = (analyze(path, min_sdk=args.min_sdk, target_sdk=args.target_sdk, **_filters(args))
+                    for path in args.diff)
+        diff = diff_results(old, new)
+    except ManifestError as e:
+        error_console.print(f"[bold red][!] Error:[/bold red] {escape(str(e))}")
+        return 1
+    except Exception as e:  # noqa: BLE001 - report anything else cleanly unless --debug
+        if args.debug:
+            raise
+        error_console.print(f"[bold red][!] Unexpected error:[/bold red] {escape(str(e))}  "
+                            "[dim](run with --debug for the traceback)[/dim]")
+        return 1
+    if not (args.quiet or to_stdout):
+        render_diff(diff, term)
+    if to_stdout or args.output:
+        try:
+            write_report(diff, '-' if to_stdout else args.output, fmt)
+        except OSError as e:
+            error_console.print(f"[bold red][!] Error:[/bold red] Can't write {escape(args.output)}: "
+                                f"{escape(e.strerror or str(e))}")
+            return 1
+    if args.fail_on:
+        failing = [f for f in diff["findings"]["added"] if _at_least(f["severity"], args.fail_on)]
+        if failing:
+            error_console.print(f"[bold red][!][/bold red] {len(failing)} new finding(s) at or above "
+                                f"{args.fail_on}: failing (--fail-on {args.fail_on})")
+            return EXIT_FINDINGS
+    return 0
+
+
 def main(argv=None):
     """Command-line entry point. Returns the exit code."""
     parser = build_parser()
@@ -3273,19 +4040,21 @@ def main(argv=None):
         if not Path(folder).is_dir():
             parser.error(f"-d/--dir expects a folder: {folder}")
     inputs = args.files + args.dirs + args.paths
-    if not inputs:
+    if args.diff and inputs:
+        parser.error("--diff takes the two inputs to compare: don't give others")
+    if not inputs and not args.diff:
         parser.error("give a manifest, folder or APK to analyze (-f FILE, -d DIR or PATH)")
     to_stdout = args.output == '-' or (args.output is None and args.format is not None)
     fmt = args.format or format_for_path(args.output)
     term = Console(file=console.file, highlight=False, color_system=None) if args.no_color else console
+    if args.diff:
+        return _main_diff(args, to_stdout, fmt, term)
+    show = {name for name, on in (('drozer', args.drozer), ('poc', args.poc)) if on}
 
     results, failed = [], 0
     for path in inputs:
         try:
-            result = analyze(path, min_sdk=args.min_sdk, target_sdk=args.target_sdk,
-                             types=[t for group in args.types or [] for t in group],
-                             only_unprotected=args.only_unprotected,
-                             exclude_prefixes=args.exclude_prefix, include_sdk=args.include_sdk)
+            result = analyze(path, min_sdk=args.min_sdk, target_sdk=args.target_sdk, **_filters(args))
         except ManifestError as e:
             error_console.print(f"[bold red][!] Error:[/bold red] {escape(str(e))}")
             failed += 1
@@ -3300,7 +4069,7 @@ def main(argv=None):
         if not (args.quiet or to_stdout):
             if results:
                 term.print()
-            render(result, term, args.output)
+            render(result, term, args.output, show)
         results.append(result)
 
     if results and (to_stdout or args.output):
