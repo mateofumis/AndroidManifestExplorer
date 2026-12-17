@@ -40,23 +40,23 @@ def test_grant_uri_permissions_is_boolean(sample):
     assert provider["grantUriPermissions"] is True
 
 
-def test_every_finding_has_a_known_rule_and_severity(sample):
+def test_every_finding_has_a_known_rule_and_priority(sample):
     assert sample["findings"]
     for finding in sample["findings"]:
-        assert finding["rule_id"] in ame.RULES and finding["severity"] in ame.SEVERITIES
+        assert finding["rule_id"] in ame.RULES and finding["review_priority"] in ame.PRIORITIES
         assert finding["line"]
-    # A component's finding has its panel's severity (a disabled one is a level lower than its rule).
+    # A component's finding has its panel's priority (a disabled one is a level lower than its rule).
     surface = {e["name"]: e for e in sample["attack_surface"]}
     for finding in sample["findings"]:
         if finding.get("component") in surface and finding["rule_id"] == surface[finding["component"]]["rule_id"]:
-            assert finding["severity"] == surface[finding["component"]]["severity"]
+            assert finding["review_priority"] == surface[finding["component"]]["review_priority"]
 
 
 def test_summary_counts(sample):
     summary = sample["summary"]
     assert summary["components"] == len(sample["attack_surface"])
-    for severity in ame.SEVERITIES:
-        assert summary[severity] == sum(1 for f in sample["findings"] if f["severity"] == severity)
+    for priority in ame.PRIORITIES:
+        assert summary[priority] == sum(1 for f in sample["findings"] if f["review_priority"] == priority)
     assert summary["hidden"] == {"sdk": 1}
 
 
@@ -74,10 +74,10 @@ def test_sarif(sample):
     rules = run["tool"]["driver"]["rules"]
     assert [r["id"] for r in rules] == list(ame.RULES)
     assert len(run["results"]) == len(sample["findings"])
-    levels = {"critical": "error", "warn": "warning", "info": "note"}
+    levels = {"review": "warning", "caution": "note", "info": "note"}
     for result, finding in zip(run["results"], sample["findings"]):
         assert rules[result["ruleIndex"]]["id"] == result["ruleId"] == finding["rule_id"]
-        assert result["level"] == levels[finding["severity"]]
+        assert result["level"] == levels[finding["review_priority"]]
         location = result["locations"][0]["physicalLocation"]
         assert location["artifactLocation"]["uri"].endswith("sample/AndroidManifest.xml")
         assert location["region"]["startLine"] == finding["line"]
@@ -94,8 +94,8 @@ def test_sarif_uri_is_relative_when_the_path_is(monkeypatch):
 def test_markdown(sample):
     text = ame.to_markdown(sample)
     assert "## Findings" in text and "## Attack surface" in text
-    assert "| CRITICAL | debuggable |" in text
-    assert "### CRITICAL · ACTIVITY `com.manifestexploitable.app.TransferActivity`" in text
+    assert "| REVIEW | debuggable |" in text
+    assert "### REVIEW · ACTIVITY `com.manifestexploitable.app.TransferActivity`" in text
     assert "```bash" in text
 
 

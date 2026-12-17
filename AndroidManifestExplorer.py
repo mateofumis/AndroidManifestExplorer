@@ -36,8 +36,9 @@ from rich.panel import Panel
 from rich.rule import Rule
 from rich.table import Table
 from rich.text import Text
+from rich.theme import Theme
 
-__version__ = "3.0.0"
+__version__ = "4.0.0"
 
 console = Console(highlight=False)
 error_console = Console(stderr=True, highlight=False)
@@ -638,19 +639,19 @@ PROTECTED_BROADCASTS = _prefixed({
     'android.telephony.satellite.action.': "SATELLITE_START_NON_EMERGENCY_SESSION SATELLITE_SUBSCRIBER_ID_LIST_CHANGED",
 })
 
-# Patterns of secrets worth reporting in <meta-data> values: (what it is, pattern, severity).
+# Patterns of secrets worth reporting in <meta-data> values: (what it is, pattern, review priority).
 SECRET_PATTERNS = (
-    ("AWS access key ID", re.compile(r'\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'), 'critical'),
-    ("private key", re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----'), 'critical'),
-    ("Stripe secret key", re.compile(r'\b[rs]k_live_[0-9A-Za-z]{20,}'), 'critical'),
-    ("Slack token", re.compile(r'\bxox[abposr]-[0-9A-Za-z-]{10,}'), 'critical'),
-    ("GitHub token", re.compile(r'\b(?:gh[pousr]_[0-9A-Za-z]{36}|github_pat_[0-9A-Za-z_]{40,})'), 'critical'),
-    ("Google OAuth client secret", re.compile(r'\bGOCSPX-[0-9A-Za-z_-]{28}'), 'critical'),
-    ("Mapbox secret token", re.compile(r'\bsk\.eyJ[0-9A-Za-z_.-]{20,}'), 'critical'),
-    ("Google API key", re.compile(r'\bAIza[0-9A-Za-z_-]{35}'), 'warn'),
+    ("AWS access key ID", re.compile(r'\b(?:AKIA|ASIA)[0-9A-Z]{16}\b'), 'review'),
+    ("private key", re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----'), 'review'),
+    ("Stripe secret key", re.compile(r'\b[rs]k_live_[0-9A-Za-z]{20,}'), 'review'),
+    ("Slack token", re.compile(r'\bxox[abposr]-[0-9A-Za-z-]{10,}'), 'review'),
+    ("GitHub token", re.compile(r'\b(?:gh[pousr]_[0-9A-Za-z]{36}|github_pat_[0-9A-Za-z_]{40,})'), 'review'),
+    ("Google OAuth client secret", re.compile(r'\bGOCSPX-[0-9A-Za-z_-]{28}'), 'review'),
+    ("Mapbox secret token", re.compile(r'\bsk\.eyJ[0-9A-Za-z_.-]{20,}'), 'review'),
+    ("Google API key", re.compile(r'\bAIza[0-9A-Za-z_-]{35}'), 'caution'),
 )
 # <meta-data> names whose value is a credential whatever it looks like.
-SECRET_METADATA_NAMES = {'com.facebook.sdk.ClientToken': ("Facebook client token", 'warn')}
+SECRET_METADATA_NAMES = {'com.facebook.sdk.ClientToken': ("Facebook client token", 'caution')}
 # Names that suggest a secret; such a value is reported as a possible secret.
 _SECRET_NAME_HINT = re.compile(r'secret|passw|private.?key|token|api.?key', re.I)
 
@@ -660,7 +661,7 @@ COMPONENTS = {
     'activity-alias': {'color': 'green',   'label': 'ACTIVITY-ALIAS'},
     'receiver':       {'color': 'magenta', 'label': 'RECEIVER'},
     'service':        {'color': 'blue',    'label': 'SERVICE'},
-    'provider':       {'color': 'red',     'label': 'PROVIDER'},
+    'provider':       {'color': 'cyan',    'label': 'PROVIDER'},
 }
 
 class ManifestError(Exception):
@@ -1015,42 +1016,50 @@ def _intent_filters(node):
 
 
 # --------------------------------------------------------------------------
-# Findings: rules and severities
+# Findings: rules and review priorities
 # --------------------------------------------------------------------------
 
-SEVERITIES = ('critical', 'warn', 'info')
-SEVERITY_STYLE = {'critical': 'red', 'warn': 'yellow', 'info': 'blue'}
+# How soon a finding deserves a look: an observation to validate, not a vulnerability severity.
+PRIORITIES = ('review', 'caution', 'info')
+# The names --fail-on accepted before 4.0.0.
+LEGACY_PRIORITIES = {'critical': 'review', 'warn': 'caution'}
+# Theme styles for each priority, plain and bold (see _priority_theme). Red is kept for errors.
+PRIORITY_STYLE = {p: f'priority.{p}' for p in PRIORITIES}
+PRIORITY_BADGE = {p: f'priority.{p}.badge' for p in PRIORITIES}
+PRIORITY_COLORS = {'review': '#FF9F43', 'caution': '#EACD45', 'info': '#60A5FA'}
+# 16-colour terminals have no orange (Rich would show it as bright red).
+PRIORITY_COLORS_16 = {'review': 'bright_magenta', 'caution': 'yellow', 'info': 'blue'}
 
-# rule id -> (severity, title, description). The ids appear in the JSON, SARIF and Markdown reports.
+# rule id -> (review priority, title, description). The ids appear in the JSON, SARIF and Markdown reports.
 RULES = {
-    'debuggable': ('critical', "App is debuggable",
+    'debuggable': ('review', "App is debuggable",
                    'android:debuggable="true" lets anyone with ADB access debug the app, read its data and run code in its process.'),
-    'allow-backup': ('critical', "App data can be backed up",
+    'allow-backup': ('review', "App data can be backed up",
                      'android:allowBackup="true" lets "adb backup" copy the app\'s private data when the app targets '
                      'SDK 30 or lower; from SDK 31, cloud backup and device-to-device transfer still copy it.'),
-    'shared-user-id': ('warn', "App shares a user ID",
+    'shared-user-id': ('caution', "App shares a user ID",
                        "android:sharedUserId makes the app share a Linux user ID, and so its data, with other apps signed with the same key."),
-    'cleartext-traffic': ('warn', "Cleartext traffic allowed",
+    'cleartext-traffic': ('caution', "Cleartext traffic allowed",
                           "The app permits unencrypted HTTP traffic, open to man-in-the-middle attacks: through "
                           'android:usesCleartextTraffic="true", its network security config, or the default for '
                           "apps targeting SDK 27 or lower."),
-    'user-certificates': ('warn', "User-installed CAs trusted",
+    'user-certificates': ('caution', "User-installed CAs trusted",
                           "The app trusts certificate authorities the user installs, so anyone who can add a CA to the "
                           "device can intercept its HTTPS traffic. Apps targeting SDK 23 or lower do this by default."),
-    'expired-pin-set': ('warn', "Certificate pins expired",
+    'expired-pin-set': ('caution', "Certificate pins expired",
                         "Android stops enforcing a <pin-set> after its expiration date."),
     'test-only': ('info', "Test-only APK", 'android:testOnly="true" marks a test or debug build.'),
     'network-security-config': ('info', "Custom network security config",
                                 "Review the network security policy: trusted CAs, cleartext domains and certificate pinning."),
-    'hardcoded-secret': ('warn', "Secret in the manifest",
+    'hardcoded-secret': ('caution', "Secret in the manifest",
                          "A <meta-data> value looks like an API key, token or other credential. Anyone with the APK can read it."),
     'app-links': ('info', "App Links",
                   "Intent filters with android:autoVerify: Android opens these https links in the app only if each "
                   "host's assetlinks.json lists the app's signing certificate."),
-    'task-hijacking': ('warn', "Task hijacking (StrandHogg)",
+    'task-hijacking': ('caution', "Task hijacking (StrandHogg)",
                        "Task settings that let a malicious app with the same taskAffinity put its activity in the "
                        "app's task, over the app's own screens, on Android 10 and earlier."),
-    'file-provider-root-path': ('warn', "FileProvider shares the filesystem root",
+    'file-provider-root-path': ('caution', "FileProvider shares the filesystem root",
                                 "<root-path> lets the FileProvider grant access to any file the app can read, "
                                 "including its private data, whenever the app shares a URI it didn't build itself."),
     'file-provider-broad-path': ('info', "FileProvider shares a whole directory",
@@ -1068,18 +1077,18 @@ RULES = {
                          "REQUEST_INSTALL_PACKAGES lets the app ask the user to install other APKs, as droppers do."),
     'overlay-permission': ('info', "Can draw over other apps",
                            "SYSTEM_ALERT_WINDOW lets the app show windows over other apps (overlay phishing, tapjacking)."),
-    'exported-without-permission': ('critical', "Exported component without permission",
+    'exported-without-permission': ('review', "Exported component without permission",
                                     "Any app on the device can reach this component."),
-    'normal-permission': ('critical', "Component protected by a normal permission",
+    'normal-permission': ('review', "Component protected by a normal permission",
                           "A normal-level permission is granted to any app that requests it, so it doesn't restrict access."),
-    'undeclared-permission': ('warn', "Component protected by an undeclared permission",
+    'undeclared-permission': ('caution', "Component protected by an undeclared permission",
                               "The app doesn't declare the permission. An app installed earlier can declare it and "
                               "grant it to itself (permission squatting)."),
-    'dangerous-permission': ('warn', "Component protected by a dangerous permission",
+    'dangerous-permission': ('caution', "Component protected by a dangerous permission",
                              "Any app the user grants the permission to can reach the component."),
-    'special-access-permission': ('warn', "Component protected by a special-access permission",
+    'special-access-permission': ('caution', "Component protected by a special-access permission",
                                   "Any app the user allows in Settings can reach the component."),
-    'unknown-permission-level': ('warn', "Component protected by a permission of unknown level",
+    'unknown-permission-level': ('caution', "Component protected by a permission of unknown level",
                                  "The permission's protection level couldn't be determined: check whether other apps can hold it."),
     'signature-permission': ('info', "Component protected by a signature permission",
                              "Only apps signed with the same key can reach the component."),
@@ -1112,30 +1121,41 @@ UNPROTECTED = ('none', 'normal')
 ACTION_MAIN = 'android.intent.action.MAIN'
 LAUNCHER_CATEGORIES = {'android.intent.category.LAUNCHER', 'android.intent.category.LEANBACK_LAUNCHER'}
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 # Rules that flag what an app can do rather than a weakness: for malware triage.
 MALWARE_TRIAGE_RULES = ('accessibility-service', 'notification-listener', 'device-admin', 'sms-receiver',
                         'install-packages', 'overlay-permission')
 
-
-def _severity_rank(item):
-    return SEVERITIES.index(item["severity"])
-
-
-def _lower(severity):
-    """The next severity down (info stays info)."""
-    return SEVERITIES[min(SEVERITIES.index(severity) + 1, len(SEVERITIES) - 1)]
+# Rules about who can reach an exported component (see _assess): their message is its exposure.
+# Every other finding gives security context about the app.
+EXPOSURE_RULES = ('exported-without-permission', 'normal-permission', 'undeclared-permission', 'dangerous-permission',
+                  'special-access-permission', 'unknown-permission-level', 'signature-permission',
+                  'system-permission', 'launcher-activity')
 
 
-def _finding(rule_id, message, severity=None, **where):
-    """A finding: rule, severity (the rule's own unless given), message, then where it is."""
-    return {"rule_id": rule_id, "severity": severity or RULES[rule_id][0], "message": message, **where}
+def _context_label(rule_id):
+    """How a finding's message is labelled: 'Exposure' for who can reach a component, else 'Security Context'."""
+    return "Exposure" if rule_id in EXPOSURE_RULES else "Security Context"
 
 
-def _at_least(severity, threshold):
-    """True if severity is threshold or more severe."""
-    return SEVERITIES.index(severity) <= SEVERITIES.index(threshold)
+def _priority_rank(item):
+    return PRIORITIES.index(item["review_priority"])
+
+
+def _lower(priority):
+    """The next review priority down (info stays info)."""
+    return PRIORITIES[min(PRIORITIES.index(priority) + 1, len(PRIORITIES) - 1)]
+
+
+def _finding(rule_id, message, priority=None, **where):
+    """A finding: rule, review priority (the rule's own unless given), message, then where it is."""
+    return {"rule_id": rule_id, "review_priority": priority or RULES[rule_id][0], "message": message, **where}
+
+
+def _at_least(priority, threshold):
+    """True if priority is threshold or comes before it."""
+    return PRIORITIES.index(priority) <= PRIORITIES.index(threshold)
 
 
 # --------------------------------------------------------------------------
@@ -1165,20 +1185,20 @@ def _app_flags(root, app_tag):
 
 
 def _backup_assessment(flags, package_name, target):
-    """Severity and message for android:allowBackup="true", which depend on targetSdkVersion and backup rules."""
+    """Review priority and message for android:allowBackup="true", which depend on targetSdkVersion and backup rules."""
     if target is not None and target >= 31:
-        severity = 'warn'
+        priority = 'caution'
         message = ("Cloud backup and device-to-device transfer copy the app's data. 'adb backup' no longer "
                    f"does: the app targets SDK {target} (31 or higher).")
     else:
-        severity = 'critical'
+        priority = 'review'
         message = f"Potential data theft via 'adb backup {package_name}'."
     rules = [(key, flags[key]) for key in ("dataExtractionRules", "fullBackupContent") if key in flags]
     if rules:
-        severity = _lower(severity)
+        priority = _lower(priority)
         listed = ", ".join(f"{key}={_flag_text(value)}" for key, value in rules)
         message += f" Backup rules are set ({listed}): check which files they leave in."
-    return severity, message
+    return priority, message
 
 
 def _flag_findings(flags, package_name, root_line, app_line, target=None):
@@ -1187,10 +1207,10 @@ def _flag_findings(flags, package_name, root_line, app_line, target=None):
         value = flags.get(flag)
         if value is None or not applies(value):
             continue
-        severity, message = RULES[rule_id][0], note.format(package=package_name)
+        priority, message = RULES[rule_id][0], note.format(package=package_name)
         if flag == "allowBackup":
-            severity, message = _backup_assessment(flags, package_name, target)
-        findings.append(_finding(rule_id, message, severity, flag=flag, value=value,
+            priority, message = _backup_assessment(flags, package_name, target)
+        findings.append(_finding(rule_id, message, priority, flag=flag, value=value,
                                  line=root_line if flag == "sharedUserId" else app_line))
     return findings
 
@@ -1236,8 +1256,8 @@ def _security_config_findings(root, lines, path, target=None, debuggable=False, 
     """Findings from a network security config file; name is how the manifest refers to it."""
     findings = []
 
-    def add(rule_id, message, element, value, severity=None):
-        findings.append(_finding(rule_id, message, severity, subject=name or path, value=value,
+    def add(rule_id, message, element, value, priority=None):
+        findings.append(_finding(rule_id, message, priority, subject=name or path, value=value,
                                  file=path, line=lines.get(element)))
 
     base = root.find('base-config')
@@ -1265,7 +1285,7 @@ def _security_config_findings(root, lines, path, target=None, debuggable=False, 
         domains = domains or "its domains"
         if config.get('cleartextTrafficPermitted') == 'true':
             add('cleartext-traffic', f"Cleartext HTTP is allowed to {domains}.", config,
-                "cleartextTrafficPermitted=true", severity='info')
+                "cleartextTrafficPermitted=true", priority='info')
         trusts, overrides = _trusts_user_cas(config)
         if trusts:
             add('user-certificates', f"User-installed CAs are trusted for {domains}"
@@ -1287,7 +1307,7 @@ def _security_config_findings(root, lines, path, target=None, debuggable=False, 
                 "so they apply.", debug, "certificates src=user")
         else:
             add('user-certificates', "debug-overrides trust user-installed CAs. They apply only to debuggable "
-                "builds, and this one isn't.", debug, "certificates src=user", severity='info')
+                "builds, and this one isn't.", debug, "certificates src=user", priority='info')
     return findings
 
 
@@ -1303,12 +1323,12 @@ def _all_components(app_tag, package_name, types=COMPONENTS):
 
 
 def _secret_in(name, value):
-    """(what it is, severity) if a <meta-data> name and value look like a credential, else None."""
+    """(what it is, review priority) if a <meta-data> name and value look like a credential, else None."""
     if name in SECRET_METADATA_NAMES and value:
         return SECRET_METADATA_NAMES[name]
-    for label, pattern, severity in SECRET_PATTERNS:
+    for label, pattern, priority in SECRET_PATTERNS:
         if pattern.search(value):
-            return label, severity
+            return label, priority
     if _SECRET_NAME_HINT.search(name) and len(value) >= 16 and not value.startswith(('@', '$')) \
             and not re.fullmatch(r'[\d.]+|true|false', value):
         return "possible secret", 'info'
@@ -1327,9 +1347,9 @@ def _secret_findings(root, resources, lines):
             continue
         found = _secret_in(name, value)
         if found:
-            label, severity = found
+            label, priority = found
             findings.append(_finding('hardcoded-secret', f"{label[0].upper() + label[1:]} in <meta-data> {name}.",
-                                     severity, subject=f"meta-data {name}", value=value, line=lines.get(meta)))
+                                     priority, subject=f"meta-data {name}", value=value, line=lines.get(meta)))
     return findings
 
 
@@ -1380,14 +1400,14 @@ def _task_findings(app_tag, package_name, sdk, lines):
                        "taskAffinity can put its own activity in this task, over the app's screens (StrandHogg). ")
             message += (f"Android 11 fixed this, and the app's minSdkVersion is {min_sdk}." if patched else
                         "This works on Android 10 and earlier; Google's fix for apps is minSdkVersion 30.")
-            severity = 'info' if patched else 'warn'
+            priority = 'info' if patched else 'caution'
         elif own_affinity is not None and affinity != package_name:
             message = (f"Custom taskAffinity '{affinity}': activities started in a new task join that task. "
                        "An affinity set to another app's package name is how hijacking apps reach that app's task.")
-            severity = 'info'
+            priority = 'info'
         else:
             continue
-        findings.append(_finding('task-hijacking', message, severity, component=name, type='activity',
+        findings.append(_finding('task-hijacking', message, priority, component=name, type='activity',
                                  line=lines.get(node)))
     return findings
 
@@ -2059,7 +2079,7 @@ def _launcher_kind(node):
 
 
 def _assess(entry, info, launcher_only):
-    """Severity, protection, rule id and message for an exported component."""
+    """Review priority, protection, rule id and message for an exported component."""
     comp_type = entry["type"]
     if comp_type == 'provider':
         sides = {'read': entry.get("readPermission"), 'write': entry.get("writePermission")}
@@ -2100,7 +2120,7 @@ def _assess(entry, info, launcher_only):
     else:
         rule_id = 'signature-permission'
         message = f"Protected by {permission}, a signature permission: only apps signed with the same key can {verb}."
-    return {"severity": RULES[rule_id][0], "protection": weakest, "rule_id": rule_id, "message": message}
+    return {"review_priority": RULES[rule_id][0], "protection": weakest, "rule_id": rule_id, "message": message}
 
 
 def is_sdk_component(name, package_name, prefixes=SDK_PREFIXES):
@@ -2136,7 +2156,7 @@ def _attack_surface(app_tag, package_name, sdk, lines, info, smali=None):
         # Other apps can't enable a component (that takes a signature permission), but the app can.
         enabled = get_attr(node, 'enabled') != 'false'
         if not enabled:
-            assessment["severity"] = _lower(assessment["severity"])
+            assessment["review_priority"] = _lower(assessment["review_priority"])
             assessment["message"] += " Disabled in the manifest: reachable only once the app enables it at runtime."
         fields = {"exported_reason": reason, "enabled": enabled, **assessment,
                   "sdk": is_sdk_component(full_name, package_name)}
@@ -2188,7 +2208,7 @@ def _filter_surface(surface, types=None, only_unprotected=False, exclude_prefixe
 def _component_finding(entry):
     return {
         "rule_id": entry["rule_id"],
-        "severity": entry["severity"],
+        "review_priority": entry["review_priority"],
         "message": entry["message"],
         "component": entry["name"],
         "type": entry["type"],
@@ -2905,7 +2925,7 @@ def _analyze_source(source, manifest_path, min_sdk, target_sdk, *, types, only_u
 
     surface = _attack_surface(app_tag, package_name, sdk, lines, info, source.smali)
     surface, hidden = _filter_surface(surface, types, only_unprotected, exclude_prefixes, include_sdk)
-    surface.sort(key=_severity_rank)
+    surface.sort(key=_priority_rank)
 
     flags = _app_flags(root, app_tag)
     app_line = lines.get(app_tag) if app_tag is not None else None
@@ -2921,7 +2941,7 @@ def _analyze_source(source, manifest_path, min_sdk, target_sdk, *, types, only_u
     findings += _capability_findings(root, app_tag, package_name, lines)
     findings += _file_provider_findings(app_tag, package_name, resources)
     findings += [_component_finding(e) for e in surface]
-    findings.sort(key=_severity_rank)
+    findings.sort(key=_priority_rank)
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -2938,7 +2958,7 @@ def _analyze_source(source, manifest_path, min_sdk, target_sdk, *, types, only_u
                         "used": _used_permissions(surface, info)},
         "summary": {
             "components": len(surface),
-            **{s: sum(1 for f in findings if f["severity"] == s) for s in SEVERITIES},
+            **{s: sum(1 for f in findings if f["review_priority"] == s) for s in PRIORITIES},
             "hidden": hidden,
         },
         "findings": findings,
@@ -2956,7 +2976,7 @@ def _analyze_source(source, manifest_path, min_sdk, target_sdk, *, types, only_u
 # --------------------------------------------------------------------------
 
 # Component fields compared between releases.
-DIFF_FIELDS = ("severity", "protection", "permission", "readPermission", "writePermission",
+DIFF_FIELDS = ("review_priority", "protection", "permission", "readPermission", "writePermission",
                "exported_reason", "enabled")
 
 
@@ -2968,7 +2988,7 @@ def _finding_key(finding):
 
 
 def _brief(entry):
-    return {k: entry.get(k) for k in ("type", "name", "severity", "rule_id", "message", "protection",
+    return {k: entry.get(k) for k in ("type", "name", "review_priority", "rule_id", "message", "protection",
                                         "exported_reason")}
 
 
@@ -3011,9 +3031,9 @@ def diff_results(old, new):
            if old["sdk"].get(k) != new["sdk"].get(k)}
 
     components = {
-        "added": sorted((_brief(e) for n, e in new_surface.items() if n not in old_surface), key=_severity_rank),
-        "removed": sorted((_brief(e) for n, e in old_surface.items() if n not in new_surface), key=_severity_rank),
-        "changed": sorted(changed, key=_severity_rank),
+        "added": sorted((_brief(e) for n, e in new_surface.items() if n not in old_surface), key=_priority_rank),
+        "removed": sorted((_brief(e) for n, e in old_surface.items() if n not in new_surface), key=_priority_rank),
+        "changed": sorted(changed, key=_priority_rank),
     }
     return {
         "schema_version": SCHEMA_VERSION,
@@ -3025,7 +3045,7 @@ def diff_results(old, new):
             "components_added": len(components["added"]),
             "components_removed": len(components["removed"]),
             "components_changed": len(components["changed"]),
-            "findings_added": {s: sum(1 for f in added_findings if f["severity"] == s) for s in SEVERITIES},
+            "findings_added": {s: sum(1 for f in added_findings if f["review_priority"] == s) for s in PRIORITIES},
             "findings_removed": len(old_findings) - len(set(old_findings) & set(new_findings)),
         },
         "components": components,
@@ -3041,7 +3061,7 @@ def diff_results(old, new):
         },
         "app_flags": flags,
         "sdk": sdk,
-        "findings": {"added": sorted(added_findings, key=_severity_rank),
+        "findings": {"added": sorted(added_findings, key=_priority_rank),
                      "removed": [f for k, f in old_findings.items() if k not in new_findings]},
         "_manifest_path": new.get("_manifest_path"),
         "_source": new.get("_source"),
@@ -3086,9 +3106,9 @@ def write_json(result, output_path):
         json.dump(to_json(result), f, indent=2)
 
 
-_SARIF_LEVELS = {'critical': 'error', 'warn': 'warning', 'info': 'note'}
-# GitHub code scanning ranks security results by this score: 9.0+ critical, 4.0+ medium, below low.
-_SECURITY_SEVERITY = {'critical': '9.0', 'warn': '5.0', 'info': '2.0'}
+# SARIF levels for the review priorities. There is no numeric security-severity: the findings are
+# observations to validate, not scored vulnerabilities. The review-priority property keeps the three levels.
+_SARIF_LEVELS = {'review': 'warning', 'caution': 'note', 'info': 'note'}
 
 
 def _artifact_uri(manifest_path):
@@ -3119,17 +3139,17 @@ def to_sarif(result):
     rule_ids = list(RULES)
     rules = []
     for rule_id in rule_ids:
-        severity, title, description = RULES[rule_id]
+        priority, title, description = RULES[rule_id]
         rules.append({
             "id": rule_id,
             "name": "".join(word.capitalize() for word in rule_id.split('-')),
             "shortDescription": {"text": title},
             "fullDescription": {"text": description},
             "helpUri": PROJECT_URL,
-            "defaultConfiguration": {"level": _SARIF_LEVELS[severity]},
+            "defaultConfiguration": {"level": _SARIF_LEVELS[priority]},
             "properties": {
                 "tags": ["android", "malware-triage"] if rule_id in MALWARE_TRIAGE_RULES else ["security", "android"],
-                "security-severity": _SECURITY_SEVERITY[severity],
+                "review-priority": priority,
             },
         })
 
@@ -3151,9 +3171,10 @@ def to_sarif(result):
         results.append({
             "ruleId": finding["rule_id"],
             "ruleIndex": rule_ids.index(finding["rule_id"]),
-            "level": _SARIF_LEVELS[finding["severity"]],
+            "level": _SARIF_LEVELS[finding["review_priority"]],
             "message": {"text": message},
             "locations": [location],
+            "properties": {"review-priority": finding["review_priority"]},
         })
 
     return {
@@ -3200,8 +3221,8 @@ def to_markdown(result):
         f"- **SDK:** {_sdk_plain(result.get('sdk') or {})}",
         f"- **Tool:** AndroidManifestExplorer {__version__}",
         "",
-        f"**{summary['components']}** exported component(s) · findings: **{summary['critical']}** critical · "
-        f"**{summary['warn']}** warn · **{summary['info']}** info",
+        f"**{summary['components']}** exported component(s) · findings: "
+        + " · ".join(f"**{summary[p]}** {p}" for p in PRIORITIES),
     ]
     hidden_note = _hidden_note(summary.get("hidden") or {})
     if hidden_note:
@@ -3209,10 +3230,10 @@ def to_markdown(result):
 
     out += ["", "## Findings", ""]
     if result["findings"]:
-        out += ["| Severity | Rule | Where | Line | Message |", "|---|---|---|---|---|"]
+        out += ["| Review Priority | Rule | Where | Line | Security Context |", "|---|---|---|---|---|"]
         for f in result["findings"]:
             where = f"`{_finding_where(f)}`"
-            out.append(f"| {f['severity'].upper()} | {f['rule_id']} | {_md(where)} | {f.get('line') or ''} | {_md(f['message'])} |")
+            out.append(f"| {f['review_priority'].upper()} | {f['rule_id']} | {_md(where)} | {f.get('line') or ''} | {_md(f['message'])} |")
     else:
         out.append("No findings.")
 
@@ -3233,8 +3254,8 @@ def to_markdown(result):
 
     out += ["", "## Attack surface"]
     for entry in result["attack_surface"]:
-        out += ["", f"### {entry['severity'].upper()} · {COMPONENTS[entry['type']]['label']} `{entry['name']}`", ""]
-        out.append(f"- **Risk:** {entry['message']}")
+        out += ["", f"### {entry['review_priority'].upper()} · {COMPONENTS[entry['type']]['label']} `{entry['name']}`", ""]
+        out.append(f"- **{_context_label(entry['rule_id'])}:** {entry['message']}")
         out.append(f"- **Exported:** {entry['exported_reason']}")
         if entry.get("enabled") is False:
             out.append("- **Enabled:** false (the app can enable it at runtime)")
@@ -3289,29 +3310,30 @@ def _diff_markdown(diff):
         f"- **Tool:** AndroidManifestExplorer {__version__}",
         "",
         f"**{summary['components_added']}** component(s) added · **{summary['components_removed']}** removed · "
-        f"**{summary['components_changed']}** changed · new findings: **{added['critical']}** critical · "
-        f"**{added['warn']}** warn · **{added['info']}** info · **{summary['findings_removed']}** resolved",
+        f"**{summary['components_changed']}** changed · new findings: "
+        + " · ".join(f"**{added[p]}** {p}" for p in PRIORITIES)
+        + f" · **{summary['findings_removed']}** resolved",
         "",
         "## Attack surface changes",
         "",
     ]
     components = diff["components"]
     if any(components.values()):
-        out += ["| Change | Severity | Component | Detail |", "|---|---|---|---|"]
+        out += ["| Change | Review Priority | Component | Detail |", "|---|---|---|---|"]
         for e in components["added"]:
-            out.append(f"| added | {e['severity'].upper()} | `{_md(e['name'])}` | {_md(e['message'] or '')} |")
+            out.append(f"| added | {e['review_priority'].upper()} | `{_md(e['name'])}` | {_md(e['message'] or '')} |")
         for e in components["changed"]:
             detail = "; ".join(_change_text(f, *v) for f, v in e["changes"].items())
-            out.append(f"| changed | {e['severity'].upper()} | `{_md(e['name'])}` | {_md(detail)} |")
+            out.append(f"| changed | {e['review_priority'].upper()} | `{_md(e['name'])}` | {_md(detail)} |")
         for e in components["removed"]:
-            out.append(f"| removed | {e['severity'].upper()} | `{_md(e['name'])}` | no longer in the attack surface |")
+            out.append(f"| removed | {e['review_priority'].upper()} | `{_md(e['name'])}` | no longer in the attack surface |")
     else:
         out.append("No changes to the exported components.")
     for title, key in (("New findings", "added"), ("Resolved findings", "removed")):
         findings = diff["findings"][key]
         if findings:
-            out += ["", f"## {title}", "", "| Severity | Rule | Where | Message |", "|---|---|---|---|"]
-            out += [f"| {f['severity'].upper()} | {f['rule_id']} | `{_md(_finding_where(f))}` | {_md(f['message'])} |"
+            out += ["", f"## {title}", "", "| Review Priority | Rule | Where | Security Context |", "|---|---|---|---|"]
+            out += [f"| {f['review_priority'].upper()} | {f['rule_id']} | `{_md(_finding_where(f))}` | {_md(f['message'])} |"
                     for f in findings]
     changes = [f"- Deep link added: `{_md(l['uri'])}` ({_md(l['component'])})" for l in diff["deep_links"]["added"]]
     changes += [f"- Deep link removed: `{_md(l['uri'])}` ({_md(l['component'])})" for l in diff["deep_links"]["removed"]]
@@ -3360,9 +3382,17 @@ pre {{
 """
 
 
+def _html_theme():
+    """Monokai, with a yellow that isn't the REVIEW orange and a magenta that isn't red."""
+    from rich.terminal_theme import MONOKAI, TerminalTheme
+    colors = [tuple(MONOKAI.ansi_colors[i]) for i in range(16)]
+    colors[3] = (230, 219, 116)                 # Monokai's yellow is orange
+    colors[5] = colors[13] = (215, 120, 230)    # and its magenta is the same pink-red as its red
+    return TerminalTheme(tuple(MONOKAI.background_color), tuple(MONOKAI.foreground_color), colors[:8], colors[8:])
+
+
 def to_html(result, width=140):
     """The terminal report as a standalone HTML page."""
-    from rich.terminal_theme import MONOKAI
     recorder = Console(record=True, width=width, file=io.StringIO(), highlight=False,
                        color_system="truecolor", force_terminal=True)
     if is_diff(result):
@@ -3374,7 +3404,7 @@ def to_html(result, width=140):
                 recorder.print()
             render(one, recorder)
         packages = ", ".join(r["package"] for r in _results(result))
-    page = recorder.export_html(theme=MONOKAI, code_format=_HTML_PAGE, inline_styles=True)
+    page = recorder.export_html(theme=_html_theme(), code_format=_HTML_PAGE, inline_styles=True)
     return page.replace("@@TITLE@@", html.escape(f"AndroidManifestExplorer: {packages}"))
 
 
@@ -3409,7 +3439,7 @@ def write_report(result, output_path, fmt=None):
 
 # Protection -> (style, what it means), shown next to a permission.
 PROTECTION_NOTES = {
-    'normal':     ('red',    "any app can request it"),
+    'normal':     ('priority.review', "any app can request it"),
     'undeclared': ('yellow', "another app can define it first (permission squatting)"),
     'dangerous':  ('yellow', "any app the user grants it to"),
     'appop':      ('yellow', "any app the user allows in Settings"),
@@ -3436,9 +3466,20 @@ def _sdk_summary(sdk):
     return " · ".join(parts) + f"  [dim]({escape(sdk.get('source') or '')})[/dim]"
 
 
-def _severity_badge(severity):
-    color = SEVERITY_STYLE[severity]
-    return f"[bold {color}]{severity.upper()}[/bold {color}]"
+def _priority_theme(console):
+    """The review priority styles for console: the exact colours, or ones that stay clear of red on a
+    16-colour terminal (Rich would show the orange as bright red there)."""
+    colors = PRIORITY_COLORS_16 if console.color_system in ('standard', 'windows') else PRIORITY_COLORS
+    styles = {}
+    for priority, color in colors.items():
+        styles[PRIORITY_STYLE[priority]] = color
+        styles[PRIORITY_BADGE[priority]] = f"bold {color}"
+    return Theme(styles)
+
+
+def _priority_badge(priority):
+    style = PRIORITY_BADGE[priority]
+    return f"[{style}]{priority.upper()}[/{style}]"
 
 
 def _hidden_note(hidden):
@@ -3471,16 +3512,16 @@ def _render_app_findings(console, result):
     console.print(Rule("[bold cyan]App Findings[/bold cyan]", style="cyan"))
     table = Table(box=box.SIMPLE_HEAD, show_header=True, header_style="bold white",
                   padding=(0, 1), expand=False)
-    table.add_column("Severity", style="bold", min_width=8)
+    table.add_column("Review Priority", style="bold", min_width=8)
     table.add_column("Where", style="bold white", min_width=24, overflow="fold")
     table.add_column("Value", min_width=8, overflow="fold")
-    table.add_column("Note")
+    table.add_column("Security Context")
     for f in rows:
-        color = SEVERITY_STYLE[f["severity"]]
+        color = PRIORITY_STYLE[f["review_priority"]]
         where = f.get("flag") or f.get("subject") or f.get("component") or ""
         value = _flag_text(f["value"]) if "value" in f else ""
         table.add_row(
-            _severity_badge(f["severity"]),
+            _priority_badge(f["review_priority"]),
             escape(where),
             f"[{color}]{escape(value)}[/{color}]",
             escape(f["message"]),
@@ -3612,10 +3653,10 @@ def _component_panel(entry, infos=None, extra=(), show=()):
     color, label = info['color'], info['label']
     lines = Text()
 
-    severity = entry.get("severity")
-    if severity:
-        lines.append("  Risk        : ", style="dim")
-        lines.append(entry.get("message", "") + "\n", style=SEVERITY_STYLE[severity])
+    priority = entry.get("review_priority")
+    if priority:
+        lines.append(f"  {_context_label(entry.get('rule_id')):<12}: ", style="dim")
+        lines.append(entry.get("message", "") + "\n", style=PRIORITY_STYLE[priority])
 
     reason = entry.get("exported_reason")
     if reason == 'intent-filter':
@@ -3628,9 +3669,9 @@ def _component_panel(entry, infos=None, extra=(), show=()):
         lines.append("  Enabled     : ", style="dim")
         lines.append("false (disabled in the manifest; the app can enable it at runtime)\n", style="yellow")
     for f in extra:
-        lines.append("  Also        : ", style="dim")
-        lines.append(f"{f['severity'].upper()} ", style=f"bold {SEVERITY_STYLE[f['severity']]}")
-        lines.append(f["message"] + "\n", style=SEVERITY_STYLE[f["severity"]])
+        lines.append("  Context     : ", style="dim")
+        lines.append(f"{f['review_priority'].upper()} ", style=PRIORITY_BADGE[f["review_priority"]])
+        lines.append(f["message"] + "\n", style=PRIORITY_STYLE[f["review_priority"]])
 
     inherited = entry.get("permission_source") == 'application'
     if comp_type == 'provider' and (entry.get("readPermission") or entry.get("writePermission")):
@@ -3641,8 +3682,8 @@ def _component_panel(entry, infos=None, extra=(), show=()):
             if value:
                 _append_permission(lines, value, inherited and value == entry.get("permission"), infos)
             else:
-                lines.append("NONE  ", style="bold red")
-                lines.append(f"(any app can {verb})\n", style="red")
+                lines.append("NONE  ", style=PRIORITY_BADGE['review'])
+                lines.append(f"(any app can {verb})\n", style=PRIORITY_STYLE['review'])
     else:
         lines.append("  Permission  : ", style="dim")
         permission = entry.get("permission")
@@ -3652,8 +3693,8 @@ def _component_panel(entry, infos=None, extra=(), show=()):
             lines.append("NONE  ", style="bold")
             lines.append("(launcher activity)\n", style="dim")
         else:
-            lines.append("NONE  ", style="bold red")
-            lines.append("(High Risk)\n", style="red")
+            lines.append("NONE  ", style=PRIORITY_BADGE['review'])
+            lines.append("(No permission required)\n", style=PRIORITY_STYLE['review'])
     _append_extras(lines, entry.get("extras"))
 
     if comp_type == 'provider':
@@ -3723,8 +3764,8 @@ def _component_panel(entry, infos=None, extra=(), show=()):
         _append_poc(lines, entry)
 
     title = f"[bold {color}][{label}][/bold {color}]  [white]{escape(entry['name'])}[/white]"
-    if severity:
-        title = f"{_severity_badge(severity)}  {title}"
+    if priority:
+        title = f"{_priority_badge(priority)}  {title}"
     tags = []
     if entry.get("rule_id") == 'system-permission':
         tags.append("system-protected")
@@ -3754,6 +3795,11 @@ def _version_text(version):
 
 def render(result, console, output_path=None, show=()):
     """Print the findings of analyze() to a Rich console."""
+    with console.use_theme(_priority_theme(console)):
+        _render(result, console, output_path, show)
+
+
+def _render(result, console, output_path, show):
     source = result.get("input") or {}
     kind = source.get("kind", "xml")
     source_line = ""
@@ -3803,8 +3849,8 @@ def render(result, console, output_path=None, show=()):
     console.print()
     summary_parts = [f"[bold]{len(result['attack_surface'])}[/bold] component(s) found"]
     if summary:
-        summary_parts.append("findings: " + " · ".join(f"[bold {SEVERITY_STYLE[s]}]{summary.get(s, 0)}[/bold {SEVERITY_STYLE[s]}] {s}"
-                                        for s in SEVERITIES))
+        summary_parts.append("findings: " + " · ".join(f"[{PRIORITY_BADGE[p]}]{summary.get(p, 0)}[/{PRIORITY_BADGE[p]}] {p}"
+                                                       for p in PRIORITIES))
     summary_parts.append(f"[bold]{len(result['dangerous_permissions'])}[/bold] dangerous permission(s)")
     if result.get("special_permissions"):
         summary_parts.append(f"[bold]{len(result['special_permissions'])}[/bold] special permission(s)")
@@ -3822,6 +3868,11 @@ def _change_text(field, old, new):
 
 def render_diff(diff, console):
     """Print a diff_results() result to a Rich console."""
+    with console.use_theme(_priority_theme(console)):
+        _render_diff(diff, console)
+
+
+def _render_diff(diff, console):
     def release(side):
         info = diff[side]
         version = _version_text(info.get("app_version"))
@@ -3844,16 +3895,16 @@ def render_diff(diff, console):
     components = diff["components"]
     console.print(Rule("[bold green]Attack Surface Changes[/bold green]", style="green"))
     if any(components.values()):
-        t = table("Change", "Severity", "Type", "Component", "Detail")
+        t = table("Change", "Review Priority", "Type", "Component", "Detail")
         for e in components["added"]:
-            t.add_row("[bold red]+ added[/bold red]", _severity_badge(e["severity"]), COMPONENTS[e["type"]]["label"],
+            t.add_row("[bold cyan]+ added[/bold cyan]", _priority_badge(e["review_priority"]), COMPONENTS[e["type"]]["label"],
                       escape(e["name"]), escape(e["message"] or ""))
         for e in components["changed"]:
             detail = "; ".join(_change_text(f, *v) for f, v in e["changes"].items())
-            t.add_row("[bold yellow]~ changed[/bold yellow]", _severity_badge(e["severity"]),
+            t.add_row("[bold yellow]~ changed[/bold yellow]", _priority_badge(e["review_priority"]),
                       COMPONENTS[e["type"]]["label"], escape(e["name"]), escape(detail))
         for e in components["removed"]:
-            t.add_row("[bold green]- removed[/bold green]", _severity_badge(e["severity"]),
+            t.add_row("[bold green]- removed[/bold green]", _priority_badge(e["review_priority"]),
                       COMPONENTS[e["type"]]["label"], escape(e["name"]), "no longer in the attack surface")
         console.print(t)
     else:
@@ -3863,31 +3914,31 @@ def render_diff(diff, console):
     new_findings = [f for f in diff["findings"]["added"]
                     if (f.get("component"), f["rule_id"]) not in surface_rules]
     if new_findings:
-        console.print(Rule("[bold red]New Findings[/bold red]", style="red"))
-        t = table("Severity", "Rule", "Where", "Note")
+        console.print(Rule("[bold cyan]New Findings[/bold cyan]", style="cyan"))
+        t = table("Review Priority", "Rule", "Where", "Security Context")
         for f in new_findings:
-            t.add_row(_severity_badge(f["severity"]), f["rule_id"], escape(_finding_where(f)), escape(f["message"]))
+            t.add_row(_priority_badge(f["review_priority"]), f["rule_id"], escape(_finding_where(f)), escape(f["message"]))
         console.print(t)
     if diff["findings"]["removed"]:
         console.print(Rule("[bold green]Resolved Findings[/bold green]", style="green"))
-        t = table("Severity", "Rule", "Where")
+        t = table("Review Priority", "Rule", "Where")
         for f in diff["findings"]["removed"]:
-            t.add_row(_severity_badge(f["severity"]), f["rule_id"], escape(_finding_where(f)))
+            t.add_row(_priority_badge(f["review_priority"]), f["rule_id"], escape(_finding_where(f)))
         console.print(t)
 
     other = table("Change", "What", "Detail")
     for link in diff["deep_links"]["added"]:
-        other.add_row("[bold red]+[/bold red]", "deep link", escape(f"{link['uri']}  ({link['component']})"))
+        other.add_row("[bold cyan]+[/bold cyan]", "deep link", escape(f"{link['uri']}  ({link['component']})"))
     for link in diff["deep_links"]["removed"]:
         other.add_row("[bold green]-[/bold green]", "deep link", escape(f"{link['uri']}  ({link['component']})"))
     requested = diff["permissions"]["requested"]
     for name in requested["added"]:
-        other.add_row("[bold red]+[/bold red]", "uses-permission", escape(name))
+        other.add_row("[bold cyan]+[/bold cyan]", "uses-permission", escape(name))
     for name in requested["removed"]:
         other.add_row("[bold green]-[/bold green]", "uses-permission", escape(name))
     declared = diff["permissions"]["declared"]
     for d in declared["added"]:
-        other.add_row("[bold red]+[/bold red]", "permission", escape(f"{d['name']} ({d['protectionLevel']})"))
+        other.add_row("[bold cyan]+[/bold cyan]", "permission", escape(f"{d['name']} ({d['protectionLevel']})"))
     for d in declared["removed"]:
         other.add_row("[bold green]-[/bold green]", "permission", escape(f"{d['name']} ({d['protectionLevel']})"))
     for d in declared["changed"]:
@@ -3906,8 +3957,8 @@ def render_diff(diff, console):
     parts = [f"[bold]{summary['components_added']}[/bold] component(s) added",
              f"[bold]{summary['components_removed']}[/bold] removed",
              f"[bold]{summary['components_changed']}[/bold] changed",
-             "new findings: " + " · ".join(f"[bold {SEVERITY_STYLE[s]}]{added[s]}[/bold {SEVERITY_STYLE[s]}] {s}"
-                                           for s in SEVERITIES),
+             "new findings: " + " · ".join(f"[{PRIORITY_BADGE[p]}]{added[p]}[/{PRIORITY_BADGE[p]}] {p}"
+                                           for p in PRIORITIES),
              f"[bold]{summary['findings_removed']}[/bold] resolved"]
     console.print()
     console.print(Rule(f"[dim]{' · '.join(parts)}[/dim]", style="dim"))
@@ -3965,9 +4016,10 @@ def build_parser():
                         help='Report format. Without -o the report is written to stdout instead of the terminal view')
     report.add_argument('-q', '--quiet', action='store_true', help="Don't print the terminal view")
     report.add_argument('--no-color', action='store_true', help='Print the terminal view without colors or styles')
-    report.add_argument('--fail-on', choices=SEVERITIES, metavar='{critical,warn,info}',
-                        help=f'Exit with status {EXIT_FINDINGS} if a finding has this severity or a higher one '
-                             '(with --diff: a finding the new release added)')
+    report.add_argument('--fail-on', choices=PRIORITIES + tuple(LEGACY_PRIORITIES), metavar='{review,caution,info}',
+                        help=f'Exit with status {EXIT_FINDINGS} if a finding has this review priority or a higher one '
+                             '(with --diff: a finding the new release added). critical and warn still work, '
+                             'for review and caution')
     report.add_argument('--drozer', action='store_true', help='Show Drozer commands in the terminal view')
     report.add_argument('--poc', action='store_true', help='Show a Kotlin proof-of-concept snippet per component')
 
@@ -4024,10 +4076,10 @@ def _main_diff(args, to_stdout, fmt, term):
                                 f"{escape(e.strerror or str(e))}")
             return 1
     if args.fail_on:
-        failing = [f for f in diff["findings"]["added"] if _at_least(f["severity"], args.fail_on)]
+        failing = [f for f in diff["findings"]["added"] if _at_least(f["review_priority"], args.fail_on)]
         if failing:
-            error_console.print(f"[bold red][!][/bold red] {len(failing)} new finding(s) at or above "
-                                f"{args.fail_on}: failing (--fail-on {args.fail_on})")
+            error_console.print(f"[bold yellow][!][/bold yellow] {len(failing)} new finding(s) at "
+                                f"{args.fail_on.upper()} priority or above: failing (--fail-on {args.fail_on})")
             return EXIT_FINDINGS
     return 0
 
@@ -4044,6 +4096,11 @@ def main(argv=None):
         parser.error("--diff takes the two inputs to compare: don't give others")
     if not inputs and not args.diff:
         parser.error("give a manifest, folder or APK to analyze (-f FILE, -d DIR or PATH)")
+    if args.fail_on in LEGACY_PRIORITIES:
+        new_name = LEGACY_PRIORITIES[args.fail_on]
+        error_console.print(f"[yellow]Note:[/yellow] --fail-on {args.fail_on} is deprecated: use --fail-on {new_name} "
+                            "(same threshold)")
+        args.fail_on = new_name
     to_stdout = args.output == '-' or (args.output is None and args.format is not None)
     fmt = args.format or format_for_path(args.output)
     term = Console(file=console.file, highlight=False, color_system=None) if args.no_color else console
@@ -4083,10 +4140,11 @@ def main(argv=None):
         return 1
 
     if args.fail_on:
-        failing = [f for result in results for f in result["findings"] if _at_least(f["severity"], args.fail_on)]
+        failing = [f for result in results for f in result["findings"]
+                   if _at_least(f["review_priority"], args.fail_on)]
         if failing:
-            error_console.print(f"[bold red][!][/bold red] {len(failing)} finding(s) at or above "
-                                f"{args.fail_on}: failing (--fail-on {args.fail_on})")
+            error_console.print(f"[bold yellow][!][/bold yellow] {len(failing)} finding(s) at "
+                                f"{args.fail_on.upper()} priority or above: failing (--fail-on {args.fail_on})")
             return EXIT_FINDINGS
     return 0
 

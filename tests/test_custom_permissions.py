@@ -13,30 +13,30 @@ def custom(run, fixture_path):
     return run(fixture_path("custom_permissions.xml"))
 
 
-@pytest.mark.parametrize("suffix, severity, protection, rule_id", [
-    (".AdminPanelActivity", "critical", "normal", "normal-permission"),
-    (".DefaultLevel", "critical", "normal", "normal-permission"),       # no protectionLevel means normal
+@pytest.mark.parametrize("suffix, priority, protection, rule_id", [
+    (".AdminPanelActivity", "review", "normal", "normal-permission"),
+    (".DefaultLevel", "review", "normal", "normal-permission"),       # no protectionLevel means normal
     (".SignatureService", "info", "signature", "signature-permission"),
     (".HexService", "info", "signature", "signature-permission"),       # protectionLevel="0x2"
-    (".DangerousReceiver", "warn", "dangerous", "dangerous-permission"),
-    (".SquattedReceiver", "warn", "undeclared", "undeclared-permission"),
-    (".TreeReceiver", "warn", "unknown", "unknown-permission-level"),  # under a <permission-tree>
+    (".DangerousReceiver", "caution", "dangerous", "dangerous-permission"),
+    (".SquattedReceiver", "caution", "undeclared", "undeclared-permission"),
+    (".TreeReceiver", "caution", "unknown", "unknown-permission-level"),  # under a <permission-tree>
     (".JobService", "info", "signature", "system-permission"),
     (".PushReceiver", "info", "signature", "system-permission"),
-    (".BootReceiver", "critical", "normal", "normal-permission"),
-    (".CameraGated", "warn", "dangerous", "dangerous-permission"),
-    (".OverlayGated", "warn", "appop", "special-access-permission"),
-    (".GmsGated", "warn", "unknown", "unknown-permission-level"),
+    (".BootReceiver", "review", "normal", "normal-permission"),
+    (".CameraGated", "caution", "dangerous", "dangerous-permission"),
+    (".OverlayGated", "caution", "appop", "special-access-permission"),
+    (".GmsGated", "caution", "unknown", "unknown-permission-level"),
 ])
-def test_component_assessment(custom, suffix, severity, protection, rule_id):
+def test_component_assessment(custom, suffix, priority, protection, rule_id):
     entry = by_name(custom[0], suffix)
-    assert (entry["severity"], entry["protection"], entry["rule_id"]) == (severity, protection, rule_id)
+    assert (entry["review_priority"], entry["protection"], entry["rule_id"]) == (priority, protection, rule_id)
 
 
 def test_provider_uses_its_weakest_side(custom):
     entry = by_name(custom[0], ".MixedProvider")
     assert entry["protection"] == "normal"
-    assert entry["severity"] == "critical"
+    assert entry["review_priority"] == "review"
     assert "can write it" in entry["message"]
 
 
@@ -70,7 +70,7 @@ def test_sample_admin_panel_is_flagged(run):
     from conftest import SAMPLE
     result, _ = run(SAMPLE)
     entry = by_name(result, ".AdminPanelActivity")
-    assert entry["rule_id"] == "normal-permission" and entry["severity"] == "critical"
+    assert entry["rule_id"] == "normal-permission" and entry["review_priority"] == "review"
 
 
 @pytest.mark.parametrize("level, protection", [
