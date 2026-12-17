@@ -1,21 +1,13 @@
 """Issue #6: deep link URIs and commands."""
-import shlex
-
 import pytest
 
 import AndroidManifestExplorer as ame
+from conftest import device_args
 
 
 def links(result, suffix):
     entry = next(e for e in result["attack_surface"] if e["name"].endswith(suffix))
     return entry["deep_links"]
-
-
-def device_args(command):
-    """Parse a command as the host shell and then the device shell would."""
-    host = shlex.split(command)
-    assert host[:2] == ["adb", "shell"] and len(host) == 3
-    return shlex.split(host[2])
 
 
 def arg_after(args, flag):

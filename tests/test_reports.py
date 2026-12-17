@@ -43,8 +43,13 @@ def test_grant_uri_permissions_is_boolean(sample):
 def test_every_finding_has_a_known_rule_and_severity(sample):
     assert sample["findings"]
     for finding in sample["findings"]:
-        assert finding["severity"] == ame.RULES[finding["rule_id"]][0]
+        assert finding["rule_id"] in ame.RULES and finding["severity"] in ame.SEVERITIES
         assert finding["line"]
+    # A component's finding has its panel's severity (a disabled one is a level lower than its rule).
+    surface = {e["name"]: e for e in sample["attack_surface"]}
+    for finding in sample["findings"]:
+        if finding.get("component") in surface and finding["rule_id"] == surface[finding["component"]]["rule_id"]:
+            assert finding["severity"] == surface[finding["component"]]["severity"]
 
 
 def test_summary_counts(sample):
