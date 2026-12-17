@@ -10,6 +10,8 @@
 
 A high-performance static analysis utility designed to automate the discovery of attack surfaces in Android applications. By reading the `AndroidManifest.xml` of an APK (straight from the APK, or decoded with apktool), this tool identifies exposed components, security misconfigurations, deep-link vectors, and dangerous permission usage, providing ready-to-use `adb` payloads for immediate dynamic verification.
 
+> **Note:** AndroidManifestExplorer is built for attack surface discovery. Its findings are security-relevant observations that need further validation, such as testing on a device or reviewing the code, not confirmed vulnerabilities.
+
 ## **🎯 Security Objectives**
 
 * **APK Input**: Read an APK, a split-APK bundle (`.apks`, `.xapk`) or a binary `AndroidManifest.xml` directly, without decompiling: the binary manifest and `resources.arsc` are decoded with the standard library, including manifests tampered with to break analysis tools. apktool output folders work too, and several inputs can be scanned in one run.

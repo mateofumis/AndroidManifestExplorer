@@ -3131,6 +3131,11 @@ def _component_panel(entry, infos=None, extra=()):
     return Panel(lines, title=title, border_style=color, padding=(0, 1), expand=True)
 
 
+# Printed at the end of the terminal view.
+SCOPE_NOTE = ("Note: AndroidManifestExplorer maps the attack surface. Its findings are security-relevant "
+              "observations that need further validation, not confirmed vulnerabilities.")
+
+
 def render(result, console, output_path=None):
     """Print the findings of analyze() to a Rich console."""
     kind = (result.get("input") or {}).get("kind", "xml")
@@ -3184,6 +3189,7 @@ def render(result, console, output_path=None):
     if output_path:
         summary_parts.append(f"output → [cyan]{escape(str(output_path))}[/cyan]")
     console.print(Rule(f"[dim]{' · '.join(summary_parts)}[/dim]", style="dim"))
+    console.print(f"[dim]{escape(SCOPE_NOTE)}[/dim]")
 
 
 # --------------------------------------------------------------------------
