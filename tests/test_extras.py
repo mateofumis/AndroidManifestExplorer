@@ -102,6 +102,14 @@ def test_drozer_provider_and_deep_link_commands():
     link = next(e for e in result["attack_surface"] if e["name"].endswith(".DeepLinkActivity"))["deep_links"][0]
     args = drozer_args(link["drozer_command"])
     assert args[args.index("--data-uri") + 1] == link["test_uri"]
+    # Drozer can't limit an implicit intent to one package: the command names the component.
+    assert args[args.index("--component") + 1:] == ["com.manifestexploitable.app",
+                                                    "com.manifestexploitable.app.DeepLinkActivity"]
+    # A provider behind a permission: the commands fail without it, and Drozer's scanners can't tell.
+    guarded = next(e for e in result["attack_surface"] if e["name"].endswith(".UserDataProvider"))
+    [note] = guarded["command_notes"]
+    assert note.startswith("Needs com.manifestexploitable.app.ACCESS_ACCOUNTS") and "'Not Vulnerable'" in note
+    assert provider["command_notes"] == []          # AccountsProvider has no permission
 
 
 def test_drozer_quotes_what_its_console_would_split_or_drop(tmp_path):

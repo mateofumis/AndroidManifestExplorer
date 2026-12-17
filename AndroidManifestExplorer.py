@@ -800,14 +800,18 @@ def _am_start(action, target, uri=None, mime=None, explicit=False):
     return _adb_shell(" ".join(parts))
 
 
-def _drozer_start(action, package_name, component, uri=None, mime=None, explicit=False):
-    """The Drozer command for a deep link or MIME-type intent."""
+def _drozer_start(action, package_name, component, uri=None, mime=None):
+    """The Drozer command for a deep link or MIME-type intent.
+
+    Drozer can't limit an implicit intent to one package (am start can), so without the
+    component Android may show a chooser or pick another app: the command names it.
+    """
     parts = ["run app.activity.start --action", _dz(action)]
     if uri is not None:
         parts += ["--data-uri", _dz(uri)]
     if mime is not None:
         parts += ["--mimetype", _dz(mime)]
-    if explicit:
+    if component:
         parts += ["--component", _dz(package_name), _dz(component)]
     return " ".join(parts)
 
@@ -886,7 +890,7 @@ def analyze_deep_links(activity_node, package_name, component=None):
                 if verified:
                     entry["assetlinks_url"] = f"https://{verified}/.well-known/assetlinks.json"
                 entry["attack_command"] = _am_start(action, target, test, mime, explicit)
-                entry["drozer_command"] = _drozer_start(action, package_name, component, test, mime, explicit)
+                entry["drozer_command"] = _drozer_start(action, package_name, component, test, mime)
                 results.append(entry)
         elif mime_types:
             for action, mime in product(actions, mime_types):
@@ -894,7 +898,7 @@ def analyze_deep_links(activity_node, package_name, component=None):
                     "mime_type": mime, "action": action,
                     "has_default_category": has_default,
                     "attack_command": _am_start(action, target, mime=mime, explicit=explicit),
-                    "drozer_command": _drozer_start(action, package_name, component, mime=mime, explicit=explicit),
+                    "drozer_command": _drozer_start(action, package_name, component, mime=mime),
                 })
 
     return results
@@ -1638,11 +1642,12 @@ def _component_commands(comp_type, node, package_name, full_name, permission, ex
                              "action ignore it.")
     if comp_type == 'service':
         commands += [command('am start-foreground-service', action, categories) for action, categories in variants]
-        notes.append("'am startservice' fails while the app is in the background (Android 8+): open the app first, "
-                     "or use 'am start-foreground-service'. A service that only allows binding needs a client app.")
+        notes.append("'am startservice' and Drozer's app.service.start fail while the app is in the background "
+                     "(Android 8+): open the app first, or use 'am start-foreground-service'. A service that only "
+                     "allows binding needs a client app.")
     if permission:
         notes.append(f"Needs {permission}. adb shell (uid 2000) holds some permissions apps can't get and lacks "
-                     "others, so the result from adb doesn't show what another app can do.")
+                     "others, and Drozer's agent holds only its own, so neither shows what another app can do.")
     unsent = [f"{e['name']} ({e['type']})" for e in extras if not EXTRA_TYPES.get(e["type"], (None,))[0]]
     if unsent:
         notes.append(f"adb can't send these extras: {', '.join(unsent)}. The PoC snippet shows where they go.")
@@ -1995,6 +2000,14 @@ def _provider_entry(node, full_name, permission, permission_source, package_name
     entry["commands"] = commands
     if path_perms:
         entry["path_permissions"] = path_perms
+    notes = []
+    needed = _dedupe(p for p in (read_permission, write_permission) if p)
+    if needed and authorities:
+        notes.append(f"Needs {' or '.join(needed)}. adb shell and Drozer's agent usually don't hold it, so these "
+                     "commands fail with Permission Denial, and Drozer's scanners then report 'Not Vulnerable' "
+                     "without having tested. A PoC app that requests the permission can, if its level allows "
+                     "(see the PoC snippet).")
+    entry["command_notes"] = notes
     if authorities:
         entry["poc_kotlin"] = _poc_provider(package_name, full_name, authorities,
                                             _poc_manifest_lines(package_name, [read_permission], info))
@@ -3666,6 +3679,8 @@ def _component_panel(entry, infos=None, extra=(), show=()):
             if 'drozer' in show:
                 for command in cmds.get("drozer", []):
                     _append_drozer(lines, command)
+        for note in entry.get("command_notes", []):
+            lines.append("  ! " + note + "\n", style="yellow")
     else:
         lines.append("\n")
         if entry.get("targetActivity"):
