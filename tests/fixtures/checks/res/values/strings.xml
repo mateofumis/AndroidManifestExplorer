@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Checks</string>
+    <string name="facebook_client_token">0f1e2d3c4b5a69788796a5b4c3d2e1f0</string>
+    <string name="analytics_token">a8f5f167f44f4964e6c998dee827110c</string>
+</resources>

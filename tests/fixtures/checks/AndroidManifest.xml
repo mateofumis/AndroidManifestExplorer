@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!-- Fixture for the v2.4 checks (issues #10, #11, #12). Built into ../checks.apk with apktool; see test_apk.py. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.checks">
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+    <uses-permission android:name="android.permission.RECEIVE_SMS"/>
+    <application android:allowBackup="true" android:dataExtractionRules="@xml/backup_rules"
+        android:debuggable="@bool/debug_build" android:label="@string/app_name"
+        android:networkSecurityConfig="@xml/network_security_config">
+        <meta-data android:name="com.google.android.geo.API_KEY" android:value="AIzaSyA1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q"/>
+        <meta-data android:name="com.facebook.sdk.ClientToken" android:value="@string/facebook_client_token"/>
+        <meta-data android:name="analytics.api_token" android:resource="@string/analytics_token"/>
+        <meta-data android:name="com.example.checks.version" android:value="1.2.3"/>
+        <activity android:exported="true" android:launchMode="singleTask" android:name=".MainActivity">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+        <activity android:exported="@bool/links_exported" android:name=".LinkActivity">
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW"/>
+                <category android:name="android.intent.category.DEFAULT"/>
+                <category android:name="android.intent.category.BROWSABLE"/>
+                <data android:host="checks.example.com" android:scheme="https"/>
+                <data android:host="*.example.org"/>
+            </intent-filter>
+        </activity>
+        <activity android:allowTaskReparenting="true" android:name=".ReparentActivity" android:taskAffinity="com.victim.bank"/>
+        <activity android:launchMode="singleTask" android:name=".SafeActivity" android:taskAffinity=""/>
+        <service android:exported="true" android:name=".ReaderService" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService"/>
+            </intent-filter>
+        </service>
+        <service android:exported="true" android:name=".NotificationService" android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService"/>
+            </intent-filter>
+        </service>
+        <receiver android:exported="true" android:name=".AdminReceiver" android:permission="android.permission.BIND_DEVICE_ADMIN">
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED"/>
+            </intent-filter>
+        </receiver>
+        <receiver android:exported="true" android:name=".SmsReceiver">
+            <intent-filter android:priority="999">
+                <action android:name="android.provider.Telephony.SMS_RECEIVED"/>
+            </intent-filter>
+        </receiver>
+        <receiver android:exported="true" android:name=".BootReceiver">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED"/>
+                <action android:name="com.example.checks.REFRESH"/>
+            </intent-filter>
+        </receiver>
+        <receiver android:exported="true" android:name=".Outer$Inner"/>
+        <provider android:authorities="com.example.checks.files" android:exported="false" android:grantUriPermissions="true" android:name="androidx.core.content.FileProvider">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths"/>
+        </provider>
+    </application>
+</manifest>

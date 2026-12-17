@@ -16,12 +16,6 @@ def test_footer_count_matches_json(run):
     assert count == len(result["attack_surface"])
 
 
-def test_disabled_component_is_skipped(run):
-    result, text = run(SAMPLE)
-    assert "HiddenDebugActivity" not in text
-    assert all("HiddenDebugActivity" not in e["name"] for e in result["attack_surface"])
-
-
 def test_resolve_class_name():
     assert ame.resolve_class_name(".Main", "com.x") == "com.x.Main"
     assert ame.resolve_class_name("Main", "com.x") == "com.x.Main"

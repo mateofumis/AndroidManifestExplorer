@@ -5,7 +5,7 @@ import pytest
 from rich.console import Console
 
 import AndroidManifestExplorer as ame
-from conftest import SAMPLE, SAMPLE_OUTPUT, load_json
+from conftest import FIXTURES, SAMPLE, SAMPLE_OUTPUT, load_json
 
 
 @pytest.fixture(autouse=True)
@@ -43,9 +43,57 @@ def test_missing_file(quiet_console, error_output, tmp_path):
 
 def test_invalid_xml(error_output, tmp_path):
     bad = tmp_path / "AndroidManifest.xml"
-    bad.write_bytes(b"\x03\x00\x08\x00binary")
+    bad.write_bytes(b"<manifest><application></manifest>")
     assert ame.main(["-f", str(bad)]) == 1
     assert "Not a valid XML file" in error_output.getvalue()
+
+
+def test_invalid_binary_xml(error_output, tmp_path):
+    bad = tmp_path / "AndroidManifest.xml"
+    bad.write_bytes(b"\x03\x00\x08\x00binary")
+    assert ame.main(["-f", str(bad)]) == 1
+    assert "Not a valid binary XML file" in error_output.getvalue()
+
+
+def test_several_inputs(tmp_path, quiet_console):
+    out = tmp_path / "out.json"
+    apk = FIXTURES / "checks.apk"
+    assert ame.main([str(SAMPLE), "-f", str(apk), "-d", str(FIXTURES / "checks"), "-o", str(out)]) == 0
+    data = load_json(out)
+    # -f, then -d, then the paths without an option
+    assert [r["package"] for r in data] == ["com.example.checks", "com.example.checks", "com.manifestexploitable.app"]
+    assert [r["input"]["kind"] for r in data] == ["apk", "apktool", "xml"]
+    assert quiet_console.getvalue().count("╭─") > 3
+
+
+def test_several_inputs_in_one_sarif_run(tmp_path):
+    out = tmp_path / "out.sarif"
+    assert ame.main([str(SAMPLE), str(FIXTURES / "checks.apk"), "-q", "-o", str(out)]) == 0
+    runs = load_json(out)["runs"]
+    assert len(runs) == 1
+    uris = {r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"] for r in runs[0]["results"]}
+    assert len(uris) == 2
+
+
+def test_one_failing_input_still_reports_the_others(tmp_path, error_output):
+    out = tmp_path / "out.json"
+    assert ame.main([str(tmp_path / "missing.xml"), str(SAMPLE), "-q", "-o", str(out)]) == 1
+    assert "File not found" in error_output.getvalue()
+    assert [r["package"] for r in load_json(out)] == ["com.manifestexploitable.app"]
+
+
+def test_input_is_required(capsys):
+    with pytest.raises(SystemExit) as exc:
+        ame.main([])
+    assert exc.value.code == 2
+    assert "give a manifest, folder or APK" in capsys.readouterr().err
+
+
+def test_dir_must_be_a_folder(capsys):
+    with pytest.raises(SystemExit) as exc:
+        ame.main(["-d", str(SAMPLE)])
+    assert exc.value.code == 2
+    assert "-d/--dir expects a folder" in capsys.readouterr().err
 
 
 def test_unexpected_error_is_reported(error_output, monkeypatch):
