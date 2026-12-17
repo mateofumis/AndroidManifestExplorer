@@ -28,12 +28,12 @@ def test_releases(diff):
 
 def test_components(diff):
     components = diff["components"]
-    assert [(short(e["name"]), e["severity"]) for e in components["added"]] == [("Upload", "critical")]
+    assert [(short(e["name"]), e["review_priority"]) for e in components["added"]] == [("Upload", "review")]
     assert [short(e["name"]) for e in components["removed"]] == ["Legacy"]
     [changed] = components["changed"]
     assert short(changed["name"]) == "Profile"
     assert changed["changes"] == {
-        "severity": ["warn", "critical"],
+        "review_priority": ["caution", "review"],
         "protection": ["dangerous", "none"],
         "permission": ["android.permission.CAMERA", None],
     }
@@ -58,7 +58,7 @@ def test_findings(diff):
     assert removed == {("exported-without-permission", "Legacy"), ("dangerous-permission", "Profile")}
     assert diff["summary"] == {
         "components_added": 1, "components_removed": 1, "components_changed": 1,
-        "findings_added": {"critical": 3, "warn": 0, "info": 0}, "findings_removed": 2,
+        "findings_added": {"review": 3, "caution": 0, "info": 0}, "findings_removed": 2,
     }
 
 
@@ -72,7 +72,7 @@ def test_terminal_and_reports(diff):
     buf = io.StringIO()
     ame.render_diff(diff, Console(file=buf, width=200, color_system=None))
     text = buf.getvalue()
-    for expected in ("release diff", "+ added", "~ changed", "- removed", "severity warn → critical",
+    for expected in ("release diff", "+ added", "~ changed", "- removed", "review_priority caution → review",
                      "New Findings", "Resolved Findings", "diffapp://account", "android.permission.READ_SMS",
                      "debuggable false → true", "1 component(s) added"):
         assert expected in text, expected
@@ -93,7 +93,7 @@ def test_cli_diff(tmp_path, capsys, monkeypatch):
     assert json.loads(out.read_text())["summary"]["components_added"] == 1
     # --fail-on looks at the new findings only: the same release twice passes.
     assert ame.main(["--diff", str(NEW), str(NEW), "-q", "--fail-on", "info"]) == 0
-    assert ame.main(["--diff", str(OLD), str(NEW), "-q", "--fail-on", "critical"]) == ame.EXIT_FINDINGS
+    assert ame.main(["--diff", str(OLD), str(NEW), "-q", "--fail-on", "review"]) == ame.EXIT_FINDINGS
     assert "3 new finding(s)" in errors.getvalue()
     assert ame.main(["--diff", str(OLD), str(tmp_path / "missing.xml")]) == 1
 

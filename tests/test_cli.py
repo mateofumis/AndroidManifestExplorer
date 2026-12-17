@@ -172,7 +172,7 @@ def test_no_color(monkeypatch, extra, styled):
 
 
 @pytest.mark.parametrize("args, code", [
-    (["--fail-on", "critical"], 3),
+    (["--fail-on", "review"], 3),
     (["--fail-on", "info", "--type", "provider", "--only-unprotected"], 3),
     # Flags still count; a manifest without flags and without matching components passes.
 ])
@@ -184,14 +184,14 @@ def test_fail_on(args, code, error_output):
 def test_fail_on_passes_without_findings(fixture_path):
     path = str(fixture_path("provider_half_open.xml"))
     assert ame.main(["-f", path, "-q", "--fail-on", "info", "--type", "activity"]) == 0
-    assert ame.main(["-f", path, "-q", "--fail-on", "critical"]) == 3
+    assert ame.main(["-f", path, "-q", "--fail-on", "review"]) == 3
 
 
 def test_fail_on_threshold(fixture_path):
     # Only a system-protected (info) component and no flags.
     path = str(fixture_path("noise.xml"))
     args = ["-f", path, "-q", "--exclude-prefix", "com.google.firebase.demoapp.", "--include-sdk", "--type", "service"]
-    assert ame.main(args + ["--fail-on", "warn"]) == 0
+    assert ame.main(args + ["--fail-on", "caution"]) == 0
     assert ame.main(args + ["--fail-on", "info"]) == 3
 
 

@@ -47,4 +47,4 @@ def test_unprotected_provider(run, fixture_path):
     result, text = run(fixture_path("provider_half_open.xml"))
     entry = by_name(result, ".Open")
     assert entry["readPermission"] is None and entry["writePermission"] is None
-    assert "NONE  (High Risk)" in text
+    assert "NONE  (No permission required)" in text

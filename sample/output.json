@@ -1,8 +1,8 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "tool": {
     "name": "AndroidManifestExplorer",
-    "version": "3.0.0"
+    "version": "4.0.0"
   },
   "package": "com.manifestexploitable.app",
   "app_version": {
@@ -91,8 +91,8 @@
   },
   "summary": {
     "components": 12,
-    "critical": 10,
-    "warn": 4,
+    "review": 10,
+    "caution": 4,
     "info": 5,
     "hidden": {
       "sdk": 1
@@ -101,7 +101,7 @@
   "findings": [
     {
       "rule_id": "debuggable",
-      "severity": "critical",
+      "review_priority": "review",
       "message": "Potential data extraction and RCE.",
       "flag": "debuggable",
       "value": true,
@@ -109,7 +109,7 @@
     },
     {
       "rule_id": "allow-backup",
-      "severity": "critical",
+      "review_priority": "review",
       "message": "Potential data theft via 'adb backup com.manifestexploitable.app'.",
       "flag": "allowBackup",
       "value": true,
@@ -117,7 +117,7 @@
     },
     {
       "rule_id": "exported-without-permission",
-      "severity": "critical",
+      "review_priority": "review",
       "message": "Exported activity with no permission: any app can start it.",
       "component": "com.manifestexploitable.app.TransferActivity",
       "type": "activity",
@@ -125,7 +125,7 @@
     },
     {
       "rule_id": "exported-without-permission",
-      "severity": "critical",
+      "review_priority": "review",
       "message": "Exported activity with no permission: any app can start it.",
       "component": "com.manifestexploitable.app.DeepLinkActivity",
       "type": "activity",
@@ -133,7 +133,7 @@
     },
     {
       "rule_id": "normal-permission",
-      "severity": "critical",
+      "review_priority": "review",
       "message": "Protected by com.manifestexploitable.app.ACCESS_ACCOUNTS, a normal-level permission: any app that requests it can start it.",
       "component": "com.manifestexploitable.app.AdminPanelActivity",
       "type": "activity",
@@ -141,7 +141,7 @@
     },
     {
       "rule_id": "exported-without-permission",
-      "severity": "critical",
+      "review_priority": "review",
       "message": "Exported receiver with no permission: any app can send it broadcasts.",
       "component": "com.manifestexploitable.app.SmsInterceptReceiver",
       "type": "receiver",
@@ -149,7 +149,7 @@
     },
     {
       "rule_id": "exported-without-permission",
-      "severity": "critical",
+      "review_priority": "review",
       "message": "Exported receiver with no permission: any app can send it broadcasts.",
       "component": "com.manifestexploitable.app.AdminCommandReceiver",
       "type": "receiver",
@@ -157,7 +157,7 @@
     },
     {
       "rule_id": "exported-without-permission",
-      "severity": "critical",
+      "review_priority": "review",
       "message": "Exported service with no permission: any app can start or bind to it.",
       "component": "com.manifestexploitable.app.DataSyncService",
       "type": "service",
@@ -165,7 +165,7 @@
     },
     {
       "rule_id": "exported-without-permission",
-      "severity": "critical",
+      "review_priority": "review",
       "message": "Exported provider with no permission: any app can read and write it.",
       "component": "com.manifestexploitable.app.AccountsProvider",
       "type": "provider",
@@ -173,7 +173,7 @@
     },
     {
       "rule_id": "exported-without-permission",
-      "severity": "critical",
+      "review_priority": "review",
       "message": "Exported provider with no write permission: any app can write it.",
       "component": "com.manifestexploitable.app.UserDataProvider",
       "type": "provider",
@@ -181,7 +181,7 @@
     },
     {
       "rule_id": "shared-user-id",
-      "severity": "warn",
+      "review_priority": "caution",
       "message": "Shares UID with other apps \u2014 check companion packages for privilege escalation.",
       "flag": "sharedUserId",
       "value": "com.manifestexploitable.shared",
@@ -189,7 +189,7 @@
     },
     {
       "rule_id": "cleartext-traffic",
-      "severity": "warn",
+      "review_priority": "caution",
       "message": "App permits cleartext HTTP traffic (MITM risk).",
       "flag": "usesCleartextTraffic",
       "value": true,
@@ -197,7 +197,7 @@
     },
     {
       "rule_id": "exported-without-permission",
-      "severity": "warn",
+      "review_priority": "caution",
       "message": "Exported activity with no permission: any app can start it. Disabled in the manifest: reachable only once the app enables it at runtime.",
       "component": "com.manifestexploitable.app.HiddenDebugActivity",
       "type": "activity",
@@ -205,7 +205,7 @@
     },
     {
       "rule_id": "undeclared-permission",
-      "severity": "warn",
+      "review_priority": "caution",
       "message": "Protected by com.manifestexploitable.app.VIEW_TRANSACTIONS, which the app doesn't declare: another app can declare it first and grant it to itself (permission squatting).",
       "component": "com.manifestexploitable.app.RemoteControlService",
       "type": "service",
@@ -213,7 +213,7 @@
     },
     {
       "rule_id": "test-only",
-      "severity": "info",
+      "review_priority": "info",
       "message": "Test/Debug APK.",
       "flag": "testOnly",
       "value": true,
@@ -221,7 +221,7 @@
     },
     {
       "rule_id": "network-security-config",
-      "severity": "info",
+      "review_priority": "info",
       "message": "Review custom network security policy.",
       "flag": "networkSecurityConfig",
       "value": "@xml/network_security_config",
@@ -229,7 +229,7 @@
     },
     {
       "rule_id": "sms-receiver",
-      "severity": "info",
+      "review_priority": "info",
       "message": "Receives incoming SMS, including one-time codes.",
       "component": "com.manifestexploitable.app.SmsInterceptReceiver",
       "type": "receiver",
@@ -237,7 +237,7 @@
     },
     {
       "rule_id": "launcher-activity",
-      "severity": "info",
+      "review_priority": "info",
       "message": "Launcher activity: exported on purpose so the launcher can start it.",
       "component": "com.manifestexploitable.app.MainActivity",
       "type": "activity",
@@ -245,7 +245,7 @@
     },
     {
       "rule_id": "system-permission",
-      "severity": "info",
+      "review_priority": "info",
       "message": "Protected by android.permission.BIND_JOB_SERVICE, which only the system can hold.",
       "component": "com.manifestexploitable.app.SyncJobService",
       "type": "service",
@@ -258,7 +258,7 @@
       "name": "com.manifestexploitable.app.TransferActivity",
       "exported_reason": "explicit",
       "enabled": true,
-      "severity": "critical",
+      "review_priority": "review",
       "protection": "none",
       "rule_id": "exported-without-permission",
       "message": "Exported activity with no permission: any app can start it.",
@@ -283,7 +283,7 @@
       "name": "com.manifestexploitable.app.DeepLinkActivity",
       "exported_reason": "explicit",
       "enabled": true,
-      "severity": "critical",
+      "review_priority": "review",
       "protection": "none",
       "rule_id": "exported-without-permission",
       "message": "Exported activity with no permission: any app can start it.",
@@ -347,7 +347,7 @@
       "name": "com.manifestexploitable.app.AdminPanelActivity",
       "exported_reason": "explicit",
       "enabled": true,
-      "severity": "critical",
+      "review_priority": "review",
       "protection": "normal",
       "rule_id": "normal-permission",
       "message": "Protected by com.manifestexploitable.app.ACCESS_ACCOUNTS, a normal-level permission: any app that requests it can start it.",
@@ -374,7 +374,7 @@
       "name": "com.manifestexploitable.app.SmsInterceptReceiver",
       "exported_reason": "intent-filter",
       "enabled": true,
-      "severity": "critical",
+      "review_priority": "review",
       "protection": "none",
       "rule_id": "exported-without-permission",
       "message": "Exported receiver with no permission: any app can send it broadcasts.",
@@ -408,7 +408,7 @@
       "name": "com.manifestexploitable.app.AdminCommandReceiver",
       "exported_reason": "explicit",
       "enabled": true,
-      "severity": "critical",
+      "review_priority": "review",
       "protection": "none",
       "rule_id": "exported-without-permission",
       "message": "Exported receiver with no permission: any app can send it broadcasts.",
@@ -432,7 +432,7 @@
       "name": "com.manifestexploitable.app.DataSyncService",
       "exported_reason": "intent-filter",
       "enabled": true,
-      "severity": "critical",
+      "review_priority": "review",
       "protection": "none",
       "rule_id": "exported-without-permission",
       "message": "Exported service with no permission: any app can start or bind to it.",
@@ -465,7 +465,7 @@
       "name": "com.manifestexploitable.app.AccountsProvider",
       "exported_reason": "explicit",
       "enabled": true,
-      "severity": "critical",
+      "review_priority": "review",
       "protection": "none",
       "rule_id": "exported-without-permission",
       "message": "Exported provider with no permission: any app can read and write it.",
@@ -521,7 +521,7 @@
       "name": "com.manifestexploitable.app.UserDataProvider",
       "exported_reason": "explicit",
       "enabled": true,
-      "severity": "critical",
+      "review_priority": "review",
       "protection": "none",
       "rule_id": "exported-without-permission",
       "message": "Exported provider with no write permission: any app can write it.",
@@ -567,7 +567,7 @@
       "name": "com.manifestexploitable.app.HiddenDebugActivity",
       "exported_reason": "explicit",
       "enabled": false,
-      "severity": "warn",
+      "review_priority": "caution",
       "protection": "none",
       "rule_id": "exported-without-permission",
       "message": "Exported activity with no permission: any app can start it. Disabled in the manifest: reachable only once the app enables it at runtime.",
@@ -592,7 +592,7 @@
       "name": "com.manifestexploitable.app.RemoteControlService",
       "exported_reason": "explicit",
       "enabled": true,
-      "severity": "warn",
+      "review_priority": "caution",
       "protection": "undeclared",
       "rule_id": "undeclared-permission",
       "message": "Protected by com.manifestexploitable.app.VIEW_TRANSACTIONS, which the app doesn't declare: another app can declare it first and grant it to itself (permission squatting).",
@@ -620,7 +620,7 @@
       "name": "com.manifestexploitable.app.MainActivity",
       "exported_reason": "intent-filter",
       "enabled": true,
-      "severity": "info",
+      "review_priority": "info",
       "protection": "none",
       "rule_id": "launcher-activity",
       "message": "Launcher activity: exported on purpose so the launcher can start it.",
@@ -654,7 +654,7 @@
       "name": "com.manifestexploitable.app.SyncJobService",
       "exported_reason": "explicit",
       "enabled": true,
-      "severity": "info",
+      "review_priority": "info",
       "protection": "signature",
       "rule_id": "system-permission",
       "message": "Protected by android.permission.BIND_JOB_SERVICE, which only the system can hold.",

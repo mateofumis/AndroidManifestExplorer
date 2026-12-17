@@ -18,7 +18,8 @@ ASSETS = Path("assets")
 SVG = ASSETS / "preview.svg"
 PNG = ASSETS / "preview.png"
 
-recording_console = Console(record=True, highlight=False)
+# Truecolor, so the preview shows the exact review priority colours whatever terminal runs this.
+recording_console = Console(record=True, highlight=False, color_system="truecolor")
 
 ame.analyze_manifest("sample/AndroidManifest.xml", console=recording_console)
 

@@ -10,11 +10,11 @@ def by_name(result, suffix):
     return next(e for e in result["attack_surface"] if e["name"].endswith(suffix))
 
 
-def test_sorted_by_severity(run, fixture_path):
+def test_sorted_by_priority(run, fixture_path):
     result, _ = run(fixture_path("noise.xml"))
-    ranks = [ame.SEVERITIES.index(e["severity"]) for e in result["attack_surface"]]
+    ranks = [ame.PRIORITIES.index(e["review_priority"]) for e in result["attack_surface"]]
     assert ranks == sorted(ranks)
-    # Document order is kept within a severity.
+    # Document order is kept within a priority.
     assert names(result) == ["LinkingLauncher", "Alias", "DebugReceiver", "OpenService", "Files",
                              "JobsActivity", "MainActivity"]
 
@@ -22,15 +22,15 @@ def test_sorted_by_severity(run, fixture_path):
 def test_launcher_activity_is_informational(run, fixture_path):
     result, text = run(fixture_path("noise.xml"))
     main = by_name(result, ".MainActivity")
-    assert (main["severity"], main["rule_id"], main["launcher"]) == ("info", "launcher-activity", True)
+    assert (main["review_priority"], main["rule_id"], main["launcher"]) == ("info", "launcher-activity", True)
     assert "NONE  (launcher activity)" in text
 
 
-def test_launcher_with_deep_links_stays_critical(run, fixture_path):
+def test_launcher_with_deep_links_stays_review(run, fixture_path):
     result, _ = run(fixture_path("noise.xml"))
     entry = by_name(result, ".LinkingLauncher")
     assert entry["launcher"] is True
-    assert entry["severity"] == "critical"
+    assert entry["review_priority"] == "review"
 
 
 def test_alias_without_filters_is_not_a_launcher(run, fixture_path):
@@ -43,7 +43,7 @@ def test_alias_without_filters_is_not_a_launcher(run, fixture_path):
 def test_system_protected_component_is_labelled(run, fixture_path):
     result, text = run(fixture_path("noise.xml"))
     entry = by_name(result, ".JobsActivity")
-    assert (entry["severity"], entry["rule_id"]) == ("info", "system-permission")
+    assert (entry["review_priority"], entry["rule_id"]) == ("info", "system-permission")
     assert "system-protected" in text
 
 
@@ -94,4 +94,4 @@ def test_exclude_prefix(run, fixture_path):
 def test_filters_change_the_findings(run, fixture_path):
     result, _ = run(fixture_path("noise.xml"), types=["provider"])
     assert [f["component"] for f in result["findings"]] == ["com.google.firebase.demoapp.Files"]
-    assert result["summary"]["critical"] == 1
+    assert result["summary"]["review"] == 1
