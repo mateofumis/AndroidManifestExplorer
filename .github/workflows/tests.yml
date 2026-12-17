@@ -36,6 +36,8 @@ jobs:
           AndroidManifestExplorer -f sample/AndroidManifest.xml -o /tmp/out.json
           AndroidManifestExplorer -f sample/AndroidManifest.xml --format sarif > /tmp/out.sarif
           python -c "import json; assert json.load(open('/tmp/out.sarif'))['version'] == '2.1.0'"
+          AndroidManifestExplorer tests/fixtures/checks.apk -d tests/fixtures/checks -q -o /tmp/inputs.json
+          python -c "import json; assert [r['input']['kind'] for r in json.load(open('/tmp/inputs.json'))] == ['apktool', 'apk']"
           set +e
           AndroidManifestExplorer -f sample/AndroidManifest.xml -q --fail-on critical
           status=$?

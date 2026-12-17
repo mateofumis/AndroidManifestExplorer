@@ -8,17 +8,23 @@
 ![PyPI - Version](https://img.shields.io/pypi/v/AndroidManifestExplorer)
 ![PyPI - Downloads](https://img.shields.io/pypi/dm/AndroidManifestExplorer)
 
-A high-performance static analysis utility designed to automate the discovery of attack surfaces in Android applications. By parsing decompiled `AndroidManifest.xml` files, this tool identifies exposed components, security misconfigurations, deep-link vectors, and dangerous permission usage, providing ready-to-use `adb` payloads for immediate dynamic verification.
+A high-performance static analysis utility designed to automate the discovery of attack surfaces in Android applications. By reading the `AndroidManifest.xml` of an APK (straight from the APK, or decoded with apktool), this tool identifies exposed components, security misconfigurations, deep-link vectors, and dangerous permission usage, providing ready-to-use `adb` payloads for immediate dynamic verification.
 
 ## **🎯 Security Objectives**
 
-* **Attack Surface Mapping**: Identify all exported Activities, Services, Broadcast Receivers, and Content Providers.  
+* **APK Input**: Read an APK, a split-APK bundle (`.apks`, `.xapk`) or a binary `AndroidManifest.xml` directly, without decompiling: the binary manifest and `resources.arsc` are decoded with the standard library, including manifests tampered with to break analysis tools. apktool output folders work too, and several inputs can be scanned in one run.
+* **Attack Surface Mapping**: Identify all exported Activities, Services, Broadcast Receivers, and Content Providers, including disabled ones, which the app can enable at runtime.  
 * **Implicit Export Detection**: Flag components that are exported by default due to the presence of intent-filters without explicit `android:exported="false"` attributes, and content providers that are exported by default because the app targets SDK 16 or lower. SDK levels are read from `<uses-sdk>` or, for apktool output, from the `apktool.yml` next to the manifest.
 * **Deep Link Analysis**: Extract URI schemes, hosts, ports, paths (`path`, `pathPrefix`, `pathPattern`, `pathSuffix`, `pathAdvancedPattern`) and scheme-specific parts (`ssp*`), and turn wildcards and patterns into concrete test URIs (e.g. `https://*.example.com/files/.*\\.json` → `https://test.example.com/files/test.json`) to facilitate intent-fuzzing and unauthorized navigation testing. Filters without the `DEFAULT` category, which implicit intents can't reach, are flagged and get a command that names the component.
 * **MIME-Type Intent Detection**: Identify activities handling file-sharing and content intents (`ACTION_SEND`, `ACTION_VIEW` with MIME types) and generate targeted ADB commands.
 * **Dangerous Permissions Audit**: Match declared `<uses-permission>` and `<uses-permission-sdk-23>` entries against 40+ Android runtime (dangerous) permissions, plus special-access permissions such as `SYSTEM_ALERT_WINDOW` and `MANAGE_EXTERNAL_STORAGE`, with their official Android descriptions and any `maxSdkVersion` limit.
-* **Provider Vulnerability Analysis**: Generate SQLi test payloads, LFI traversal commands, and detect `grantUriPermissions` and `path-permission` misconfigurations.
-* **Config Analysis**: Detect high-risk application flags such as `debuggable="true"`, `allowBackup="true"`, `usesCleartextTraffic="true"`, `sharedUserId`, `networkSecurityConfig`, and `testOnly="true"`.
+* **Runnable Commands**: Every `adb` command carries the intent filter's action and categories, is quoted for both shells (a crafted name in a malicious APK can't inject commands), and notes when it can't work as is: protected broadcasts, background service limits, bound services.
+* **Provider Vulnerability Analysis**: Generate SQLi test payloads (boolean, error-based and `sqlite_master` projection), path traversal commands (plain and URL-encoded), and detect `grantUriPermissions` and `path-permission` misconfigurations.
+* **Config Analysis**: Detect high-risk application flags such as `debuggable="true"`, `allowBackup="true"`, `usesCleartextTraffic="true"`, `sharedUserId`, and `testOnly="true"`, with severities that follow the app's `targetSdkVersion` and backup rules.
+* **Network Security Config**: Read the app's network security config to report cleartext traffic, trusted user CAs (including in `debug-overrides`) and expired certificate pins, or apply the defaults for its `targetSdkVersion` when it has none.
+* **Secrets, App Links, Task Hijacking**: Flag API keys and tokens in `<meta-data>`, list the `assetlinks.json` files behind `android:autoVerify`, and report `launchMode`, `taskAffinity` and `allowTaskReparenting` settings open to StrandHogg-style task hijacking.
+* **FileProvider Paths**: Read the FileProvider path files and flag `<root-path>` and whole-directory shares.
+* **Malware Triage**: Point out accessibility services, notification listeners, device admin receivers, SMS receivers, and requests to install packages or draw over other apps.
 * **Custom Permission Checks**: Read `<permission>` declarations and resolve the protection level of every permission guarding a component, so a component behind a `normal` permission (which any app can request) is flagged, and a custom permission the app uses but never declares is reported as a permission-squatting risk. System permissions such as `BIND_JOB_SERVICE` are recognized from the levels in the Android reference.
 * **Severity Ranking**: Every finding is `CRITICAL`, `WARN` or `INFO`, and components are sorted by it. The launcher activity and system-protected components are informational, and components of common SDKs (AndroidX, Firebase, Play services, Facebook...) are hidden unless asked for.
 * **CI Reports**: JSON, SARIF (for GitHub code scanning), Markdown and HTML reports, and `--fail-on` to fail a pipeline step on findings of a given severity.
@@ -27,7 +33,7 @@ A high-performance static analysis utility designed to automate the discovery of
 
 ### Prerequisites
 - Python 3.9+
-- [apktool](https://apktool.org/) (for decompiling binary XML)
+- Optionally, [apktool](https://apktool.org/): not needed to scan an APK, but its output folders can be scanned too
 
 ### **Setup**
 
@@ -56,39 +62,49 @@ $: pipx install AndroidManifestExplorer
 
 ## **🛠 Usage Workflow**
 
-### **1. Decompile Target APK**
+### **1. Scan an APK**
 
-The tool operates on the plain-text XML output of `apktool`.
+```bash
+$: AndroidManifestExplorer -f target_app.apk
+```
+
+`-f` also takes split-APK bundles (`.apks`, `.xapk`: the base APK is read), a binary `AndroidManifest.xml` unzipped from an APK (with `resources.arsc` next to it, resources are read too), or a decoded one. Android App Bundles (`.aab`) store the manifest as protobuf: build APKs from them with `bundletool` first.
+
+### **2. Or scan apktool output**
 
 ```bash
 $: apktool d target_app.apk -o output_dir
+$: AndroidManifestExplorer -d output_dir
 ```
 
-### **2. Execute Scan**
+From a folder, the tool also reads `apktool.yml` (SDK levels) and `res/` (the network security config, FileProvider paths, and `@string`/`@bool` values). `-f output_dir/AndroidManifest.xml` does the same.
 
-Run the explorer against the generated manifest:
+Several inputs can be scanned in one run, each with `-f` or `-d` or without an option; a report then holds all of them:
 
 ```bash
-$: AndroidManifestExplorer -f output_dir/AndroidManifest.xml
+$: AndroidManifestExplorer app-v1.apk app-v2.apk -o report.json
 ```
 
 Optionally save all findings to a JSON file:
 
 ```bash
-$: AndroidManifestExplorer -f output_dir/AndroidManifest.xml -o output.json
+$: AndroidManifestExplorer -f target_app.apk -o output.json
 ```
 
 If running the script directly without installation:
 
 ```bash
-$: python3 AndroidManifestExplorer.py -f output_dir/AndroidManifest.xml
-$: python3 AndroidManifestExplorer.py -f output_dir/AndroidManifest.xml -o output.json
+$: python3 AndroidManifestExplorer.py -f target_app.apk
+$: python3 AndroidManifestExplorer.py -f target_app.apk -o output.json
 ```
 
 Other options:
 
 | Option | Description |
 |--------|-------------|
+| `-f FILE` | A manifest (decoded or binary), APK, `.apks` or `.xapk` (repeatable) |
+| `-d DIR` | An apktool output folder (repeatable) |
+| `PATH ...` | Inputs of either kind without an option |
 | `-o FILE` | Save the report to `FILE`. The format follows `--format`, else the extension (`.json`, `.sarif`, `.md`, `.html`), else JSON. `-o -` writes it to stdout instead of the terminal view |
 | `--format json\|sarif\|md\|html` | Report format. Without `-o`, the report is written to stdout instead of the terminal view |
 | `--fail-on critical\|warn\|info` | Exit with status `3` if a finding has this severity or a higher one |
@@ -102,7 +118,7 @@ Other options:
 | `-V`, `--version` | Print the version and exit |
 | `--debug` | Show the full traceback if something unexpected fails |
 
-Exit status: `0` after a scan, `1` if the manifest can't be read or the report can't be written, `2` for invalid options, and `3` when `--fail-on` finds something. Errors are printed to stderr.
+Exit status: `0` after a scan, `1` if an input can't be read (the others are still scanned and reported) or the report can't be written, `2` for invalid options, and `3` when `--fail-on` finds something. Errors are printed to stderr.
 
 The filters apply to every output, and to `--fail-on`: a component that is filtered out doesn't fail the build.
 
@@ -136,29 +152,38 @@ A source manifest doesn't include what libraries merge into it: to check the fin
 ```python
 import AndroidManifestExplorer as ame
 
-result = ame.analyze("output_dir/AndroidManifest.xml")   # findings as a dict, nothing printed
+result = ame.analyze("target_app.apk")                   # findings as a dict, nothing printed
 print(result["summary"])                                  # components shown, findings per severity
 print(ame.format_report(result, "sarif"))                 # or "json", "md", "html"
 ```
 
-`analyze()` takes the filters as keyword arguments: `types`, `only_unprotected`, `exclude_prefixes` and `include_sdk`.
+`analyze()` reads every kind of input the command line does, and takes the filters as keyword arguments: `types`, `only_unprotected`, `exclude_prefixes` and `include_sdk`. `format_report()` also takes a list of results.
 
 ## **📊 Technical Output Overview**
 
 The tool produces color-coded Rich terminal output organized into the following sections:
 
-### **App Flags**
+### **App Findings**
 
-A severity-sorted table reporting dangerous application-level attributes:
+A severity-sorted table of the findings that aren't about one exported component (those are shown in the component's panel):
 
-| Severity | Flag |
-|----------|------|
-| CRITICAL | `debuggable="true"` — enables ADB debugging, data extraction, and RCE |
-| CRITICAL | `allowBackup="true"` — allows full data extraction via `adb backup` |
-| WARN | `usesCleartextTraffic="true"` — permits unencrypted HTTP traffic (MITM risk) |
-| WARN | `sharedUserId` — app shares a Linux UID with other packages (privilege escalation risk) |
-| INFO | `networkSecurityConfig` — custom network security policy defined, review recommended |
-| INFO | `testOnly="true"` — test or debug APK |
+| Severity | Rule | Finding |
+|----------|------|---------|
+| CRITICAL | `debuggable` | `debuggable="true"`: enables ADB debugging, data extraction, and RCE |
+| CRITICAL | `allow-backup` | `allowBackup="true"` in an app targeting SDK 30 or lower: `adb backup` copies its data. WARN from SDK 31, where only cloud backup and device transfer copy it, and a level lower again when `dataExtractionRules` or `fullBackupContent` limit what's backed up |
+| CRITICAL | `hardcoded-secret` | AWS keys, private keys, Stripe, Slack, GitHub, Google OAuth or Mapbox secrets in `<meta-data>`. WARN for Google API keys and Facebook client tokens, INFO for a long value under a name such as `api_token` |
+| WARN | `cleartext-traffic` | Cleartext HTTP allowed: `usesCleartextTraffic="true"`, the network security config's base config, or the default for apps targeting SDK 27 or lower. INFO when it's allowed for some domains only |
+| WARN | `user-certificates` | User-installed CAs trusted: by the network security config, or by default when targeting SDK 23 or lower. INFO when only `debug-overrides` trusts them and the app isn't debuggable |
+| WARN | `expired-pin-set` | A `<pin-set>` past its `expiration` date, which Android no longer enforces |
+| WARN | `task-hijacking` | `launchMode="singleTask"` or `allowTaskReparenting="true"` without `taskAffinity=""` (StrandHogg). INFO when `minSdkVersion` is 30 or higher (fixed in Android 11), and for a custom `taskAffinity` alone |
+| WARN | `file-provider-root-path` | A FileProvider path file with `<root-path>`. `file-provider-broad-path` (INFO): a share of a whole directory (`path="."`) |
+| WARN | `shared-user-id` | `sharedUserId`: app shares a Linux UID with other packages (privilege escalation risk) |
+| INFO | `app-links` | `android:autoVerify` filters, with the `https://<host>/.well-known/assetlinks.json` file to check for each host |
+| INFO | `network-security-config` | A network security config the tool couldn't read (an input without resources): review it |
+| INFO | `test-only` | `testOnly="true"`: test or debug APK |
+| INFO | malware triage | `accessibility-service`, `notification-listener`, `device-admin`, `sms-receiver` (with its priority), `install-packages` (`REQUEST_INSTALL_PACKAGES`), `overlay-permission` (`SYSTEM_ALERT_WINDOW`). Tagged `malware-triage` in SARIF |
+
+Defaults that depend on `targetSdkVersion` are only applied when it's known (from the manifest, `apktool.yml`, or `--target-sdk`).
 
 ### **Dangerous Permissions**
 
@@ -189,16 +214,26 @@ Each component gets a severity from the weakest permission that guards it (for p
 | WARN | A `dangerous` or special-access permission, a custom permission the app doesn't declare, or one whose level is unknown |
 | INFO | A `signature` permission, a system permission such as `BIND_JOB_SERVICE` (labelled `system-protected`), or the launcher activity when it has no other intent filters |
 
-Components of common SDKs and support libraries are hidden by default, with a count at the end of the section; `--include-sdk` shows them, labelled `SDK`. The app's own package is never treated as an SDK.
+Components of common SDKs and support libraries are hidden by default, with a count at the end of the section; `--include-sdk` shows them, labelled `SDK`. The app's own package is never treated as an SDK. Disabled components (`android:enabled="false"`) are shown a severity level lower and labelled `disabled`: other apps can't enable them, but the app itself can at runtime.
 
 * 🟢 **Activities** (`am start -n`) — shows protecting permission, intent-filter actions/categories/MIME types, deep links with ready-to-run ADB commands, and MIME-type-only intents (e.g. `ACTION_SEND image/*`). Deep-link commands are quoted for both the host and the device shell, so URIs containing `?`, `&` or `'` arrive intact: `adb shell "am start -W -a android.intent.action.VIEW -d '<uri>' <package>"`.
-* 🔵 **Services** (`am startservice -n`) — shows protecting permission and trigger command.
-* 🟣 **Receivers** (`am broadcast -n`) — shows protecting permission and trigger command.
-* 🔴 **Providers** (`content query --uri`) — shows the read and write permissions separately (`android:readPermission` / `android:writePermission`, each falling back to `android:permission` and then to the application's), so a provider protected for reading but writable by any app stands out. Generates three payloads per authority:
-  - Plain query: `adb shell content query --uri content://<authority>/`
-  - SQLi test: same command with `--where "1=1"`
-  - LFI test: `adb shell content read --uri content://<authority>/../../../../../../data/data/<package>/databases/`
+* 🔵 **Services** (`am startservice -n`, and `am start-foreground-service -n`) — shows protecting permission and trigger commands.
+* 🟣 **Receivers** (`am broadcast -n`) — shows protecting permission and a trigger command per action, marking the protected broadcasts only the system may send (`BOOT_COMPLETED`, `SMS_RECEIVED` and the rest of the platform's `<protected-broadcast>` list).
+* 🔴 **Providers** (`content query --uri`) — shows the read and write permissions separately (`android:readPermission` / `android:writePermission`, each falling back to `android:permission` and then to the application's), so a provider protected for reading but writable by any app stands out. Generates six payloads per authority:
+  - Plain query: `adb shell "content query --uri content://<authority>/"`
+  - SQLi tests: `--where '1=1'`; `--where "'"`, whose SQL syntax error shows the input reaches the query unsanitized; and `--projection '* FROM sqlite_master--'`, which lists the database's tables
+  - Path traversal tests: `content read` of the app's default SharedPreferences file through `../` segments, and again with them URL-encoded (`..%2F`) for providers that decode the path, such as with `Uri.getLastPathSegment()`
   - Warns if `grantUriPermissions="true"` is set or `<path-permission>` elements are present.
+
+#### About the `adb` commands
+
+Commands name the component explicitly (`-n`), so they reach it even when no intent filter would match, and add each filter's action (`-a`) and categories (`-c`), since components often check the action they receive. Activity filters with `<data>` get deep link commands instead. Names are quoted for the host shell and the device shell, so class names such as `Outer$Inner` arrive intact.
+
+Where a command can't work as printed, the panel says why:
+
+* **Protected broadcasts**: only the system may send them; `adb shell` gets a `SecurityException`, so run the command as root (on an emulator, for example). When every action of a receiver is protected, an extra command without an action is printed: it reaches the receiver, but receivers that check the action ignore it.
+* **Services**: from Android 8, `am startservice` fails while the app is in the background; open the app first or use `am start-foreground-service`, after which the app crashes unless the service calls `startForeground()` in time. Services that only allow binding can't be reached from `adb`: bind to them from a test app.
+* **`adb shell` isn't another app.** Commands run as the shell user (uid 2000), which holds many permissions apps can't get, such as `DUMP` and `INTERACT_ACROSS_USERS`, and lacks others. A command that works from `adb` shows the component can be reached, not that another app could reach it: for that, check the component's permission in the panel (who can hold it) or send the intent from a test app. Panels of protected components carry this reminder.
 
 ### **JSON Output Schema**
 
@@ -209,9 +244,13 @@ Components of common SDKs and support libraries are hidden by default, with a co
   "schema_version": 2,
   "tool": {
     "name": "AndroidManifestExplorer",
-    "version": "2.3.0"
+    "version": "2.4.0"
   },
   "package": "com.manifestexploitable.app",
+  "input": {
+    "kind": "xml",
+    "resources": false
+  },
   "sdk": {
     "minSdkVersion": 21,
     "targetSdkVersion": 30,
@@ -278,10 +317,10 @@ Components of common SDKs and support libraries are hidden by default, with a co
     ]
   },
   "summary": {
-    "components": 11,
+    "components": 12,
     "critical": 10,
-    "warn": 3,
-    "info": 4,
+    "warn": 4,
+    "info": 5,
     "hidden": {
       "sdk": 1
     }
@@ -309,6 +348,7 @@ Components of common SDKs and support libraries are hidden by default, with a co
       "type": "activity",
       "name": "com.manifestexploitable.app.AdminPanelActivity",
       "exported_reason": "explicit",
+      "enabled": true,
       "severity": "critical",
       "protection": "normal",
       "rule_id": "normal-permission",
@@ -319,12 +359,19 @@ Components of common SDKs and support libraries are hidden by default, with a co
       "permission": "com.manifestexploitable.app.ACCESS_ACCOUNTS",
       "permission_source": "component",
       "intent_filters": [],
-      "adb_command": "adb shell am start -n com.manifestexploitable.app/com.manifestexploitable.app.AdminPanelActivity"
+      "adb_command": "adb shell \"am start -n com.manifestexploitable.app/com.manifestexploitable.app.AdminPanelActivity\"",
+      "adb_commands": [
+        "adb shell \"am start -n com.manifestexploitable.app/com.manifestexploitable.app.AdminPanelActivity\""
+      ],
+      "command_notes": [
+        "Needs com.manifestexploitable.app.ACCESS_ACCOUNTS. adb shell (uid 2000) holds some permissions apps can't get and lacks others, so the result from adb doesn't show what another app can do."
+      ]
     },
     {
       "type": "provider",
       "name": "com.manifestexploitable.app.UserDataProvider",
       "exported_reason": "explicit",
+      "enabled": true,
       "severity": "critical",
       "protection": "none",
       "rule_id": "exported-without-permission",
@@ -339,15 +386,18 @@ Components of common SDKs and support libraries are hidden by default, with a co
       "authorities": [
         "com.manifestexploitable.app.userdata"
       ],
-      "adb_command": "adb shell content query --uri content://com.manifestexploitable.app.userdata/",
-      "sqli_test": "adb shell content query --uri content://com.manifestexploitable.app.userdata/ --where \"1=1\"",
-      "lfi_test": "adb shell content read --uri content://com.manifestexploitable.app.userdata/../../../../../../data/data/com.manifestexploitable.app/databases/",
+      "adb_command": "adb shell \"content query --uri content://com.manifestexploitable.app.userdata/\"",
+      "sqli_test": "adb shell \"content query --uri content://com.manifestexploitable.app.userdata/ --where '1=1'\"",
+      "lfi_test": "adb shell \"content read --uri content://com.manifestexploitable.app.userdata/../../../../../../../../data/data/com.manifestexploitable.app/shared_prefs/com.manifestexploitable.app_preferences.xml\"",
       "commands": [
         {
           "authority": "com.manifestexploitable.app.userdata",
-          "adb_command": "adb shell content query --uri content://com.manifestexploitable.app.userdata/",
-          "sqli_test": "adb shell content query --uri content://com.manifestexploitable.app.userdata/ --where \"1=1\"",
-          "lfi_test": "adb shell content read --uri content://com.manifestexploitable.app.userdata/../../../../../../data/data/com.manifestexploitable.app/databases/"
+          "adb_command": "adb shell \"content query --uri content://com.manifestexploitable.app.userdata/\"",
+          "sqli_test": "adb shell \"content query --uri content://com.manifestexploitable.app.userdata/ --where '1=1'\"",
+          "sqli_error_test": "adb shell \"content query --uri content://com.manifestexploitable.app.userdata/ --where \\\"'\\\"\"",
+          "sqli_projection_test": "adb shell \"content query --uri content://com.manifestexploitable.app.userdata/ --projection '* FROM sqlite_master--'\"",
+          "lfi_test": "adb shell \"content read --uri content://com.manifestexploitable.app.userdata/../../../../../../../../data/data/com.manifestexploitable.app/shared_prefs/com.manifestexploitable.app_preferences.xml\"",
+          "lfi_encoded_test": "adb shell \"content read --uri content://com.manifestexploitable.app.userdata/..%2F..%2F..%2F..%2F..%2F..%2F..%2F..%2Fdata%2Fdata%2Fcom.manifestexploitable.app%2Fshared_prefs%2Fcom.manifestexploitable.app_preferences.xml\""
         }
       ]
     }
@@ -361,23 +411,28 @@ Fields worth knowing:
 |-----|---------|
 | `schema_version` | Version of this structure: `2` since AndroidManifestExplorer 2.3.0. It changes when a key is renamed, removed or changes type |
 | `summary` | Number of components shown, findings per severity, and components hidden by each filter (`sdk`, `prefix`, `type`, `protected`) |
-| `findings` | One entry per finding, most severe first: `rule_id`, `severity` (`critical`, `warn`, `info`), `message`, the `component` or app `flag` it concerns, and the manifest `line` |
+| `findings` | One entry per finding, most severe first: `rule_id`, `severity` (`critical`, `warn`, `info`), `message`, what it concerns (a `component` and its `type`, an app `flag`, or a `subject` such as `meta-data <name>` or `@xml/network_security_config`), its `value`, the resource `file` when it comes from one, and the `line` |
 | `permissions.declared` | The app's `<permission>` elements, with `protectionLevel` as written and `protection`, the level it maps to |
 | `permissions.used` | Every permission guarding a component shown: `origin` (`app`, `system` or `undeclared`), level and the components it protects |
+| `input` | The kind of input (`xml`, `apktool`, `binary-xml`, `apk`, `apks`, `xapk`, `bundle`) and whether its resources could be read |
 | `sdk` | `minSdkVersion`, `targetSdkVersion` and where they were read from (`uses-sdk`, `apktool.yml`, `command line`) |
 | `special_permissions`, `permission_max_sdk` | Special-access permissions requested, and any `android:maxSdkVersion` limits |
 | `exported_reason` | Why a component is reachable: `explicit`, `intent-filter` or `sdk-default` |
 | `severity`, `protection`, `rule_id`, `message` | The component's risk. `protection` is the weakest permission guarding it: `none`, `normal`, `undeclared`, `dangerous`, `appop` (special access), `unknown` or `signature` |
-| `sdk`, `launcher`, `line` | Whether the component belongs to a common SDK, whether it is a launcher activity, and its line in the manifest |
+| `enabled`, `sdk`, `launcher`, `line` | Whether the component is enabled in the manifest, belongs to a common SDK, or is a launcher activity, and its line in the manifest |
+| `adb_commands`, `command_notes` | Every command that reaches the component, and why some of them may not work as printed. `adb_command` is the first |
 | `permission`, `permission_source` | The enforced permission and whether it is the component's own or inherited from `<application>` |
 | `readPermission`, `writePermission` | Providers only: `null` on one side means any app can read or write |
-| `authorities`, `commands` | Providers only: every authority, with its query, SQLi and LFI commands (`adb_command`, `sqli_test` and `lfi_test` at the top level repeat the first authority's) |
+| `authorities`, `commands` | Providers only: every authority, with its commands: `adb_command`, `sqli_test`, `sqli_error_test`, `sqli_projection_test`, `lfi_test`, `lfi_encoded_test` (`adb_command`, `sqli_test` and `lfi_test` at the top level repeat the first authority's) |
 | `deep_links[].test_uri` | A concrete URI matching the declared pattern; `uri` is the pattern as declared |
 | `deep_links[].has_default_category` | `false` means implicit intents can't reach the filter, so the command names the component |
+| `deep_links[].auto_verify`, `assetlinks_url` | Whether the filter has `android:autoVerify="true"`, and for its `https` hosts the `assetlinks.json` Android checks |
+
+Additions in 2.4.0, still schema 2: `input`; components' `enabled`, `adb_commands` and `command_notes`; the new provider commands; `auto_verify` and `assetlinks_url` on deep links; findings' `subject`, `value` and `file`. Disabled components are now listed instead of skipped, the commands are quoted for both shells, and severities of some findings follow `targetSdkVersion`, so a finding's `severity` can differ from its rule's default. With several inputs the JSON report is a list of these objects, and the SARIF report has one run with all their results.
 
 Changes in schema 2 (2.3.0) from the earlier output: `app_flags` and `grantUriPermissions` hold booleans instead of `"true"`/`"false"` strings, components are sorted by severity, SDK components are left out unless `--include-sdk` is given, and `schema_version`, `tool`, `permissions`, `summary`, `findings` and the per-component risk fields are new.
 
-The other formats carry the same findings: `.sarif` for code scanning (each finding points at its line in the manifest), `.md` for a report to read or attach to a pull request, and `.html` for the terminal view as a standalone page.
+The other formats carry the same findings: `.sarif` for code scanning (each finding points at its line in the manifest, or in the resource file it comes from), `.md` for a report to read or attach to a pull request, and `.html` for the terminal view as a standalone page.
 
 ### **Preview**
 
@@ -391,6 +446,8 @@ $: pytest
 ```
 
 `sample/AndroidManifest.xml` is the reference manifest: the tests check that its output matches `sample/output.json`. When a change alters the output on purpose, regenerate it with `AndroidManifestExplorer -f sample/AndroidManifest.xml -q -o sample/output.json` and review the diff.
+
+`tests/fixtures/checks/` is an apktool folder with one case of each check, and `tests/fixtures/checks.apk` is built from it with `apktool b`; the tests check that both give the same result. Rebuild the APK when the folder changes (see `tests/test_apk.py`).
 
 Releases are published to PyPI by GitHub Actions when a `v*` tag matching the version in `AndroidManifestExplorer.py` is pushed.
 
