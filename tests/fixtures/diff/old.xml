@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Issue #13: the older of two releases compared with -diff (see new.xml). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.diff"
+    android:versionCode="1" android:versionName="1.0">
+    <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="33" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <permission android:name="com.example.diff.READ" android:protectionLevel="normal" />
+    <application android:debuggable="false">
+        <activity android:name=".Main" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".Profile" android:exported="true" android:permission="android.permission.CAMERA">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="diffapp" android:host="profile" />
+            </intent-filter>
+        </activity>
+        <receiver android:name=".Legacy" android:exported="true" />
+    </application>
+</manifest>

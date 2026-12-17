@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8" standalone="no"?>
+<!-- Issue #13: intent extras read in smali (smali*/ next to the manifest, as apktool writes them). -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.extras">
+    <uses-permission android:name="com.example.extras.SYNC"/>
+    <application>
+        <activity android:exported="true" android:name=".TransferActivity">
+            <intent-filter>
+                <action android:name="com.example.extras.TRANSFER"/>
+            </intent-filter>
+        </activity>
+        <activity-alias android:exported="true" android:name=".QuickTransfer" android:targetActivity=".TransferActivity"/>
+        <activity android:exported="true" android:name=".StateActivity"/>
+        <receiver android:exported="true" android:name=".CommandReceiver"/>
+        <service android:exported="true" android:name=".SyncService" android:permission="com.example.extras.SYNC"/>
+        <activity android:exported="true" android:name=".NoSmaliActivity"/>
+    </application>
+</manifest>
