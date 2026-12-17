@@ -22,7 +22,7 @@ A high-performance static analysis utility designed to automate the discovery of
 * **Dangerous Permissions Audit**: Match declared `<uses-permission>` and `<uses-permission-sdk-23>` entries against 40+ Android runtime (dangerous) permissions, plus special-access permissions such as `SYSTEM_ALERT_WINDOW` and `MANAGE_EXTERNAL_STORAGE`, with their official Android descriptions and any `maxSdkVersion` limit.
 * **Runnable Commands**: Every `adb` command carries the intent filter's action and categories, is quoted for both shells (a crafted name in a malicious APK can't inject commands), and notes when it can't work as is: protected broadcasts, background service limits, bound services.
 * **Provider Vulnerability Analysis**: Generate SQLi test payloads (boolean, error-based and `sqlite_master` projection), path traversal commands (plain and URL-encoded), and detect `grantUriPermissions` and `path-permission` misconfigurations.
-* **Config Analysis**: Detect high-risk application flags such as `debuggable="true"`, `allowBackup="true"`, `usesCleartextTraffic="true"`, `sharedUserId`, and `testOnly="true"`, with severities that follow the app's `targetSdkVersion` and backup rules.
+* **Config Analysis**: Detect security-relevant application flags such as `debuggable="true"`, `allowBackup="true"`, `usesCleartextTraffic="true"`, `sharedUserId`, and `testOnly="true"`, with review priorities that follow the app's `targetSdkVersion` and backup rules.
 * **Network Security Config**: Read the app's network security config to report cleartext traffic, trusted user CAs (including in `debug-overrides`) and expired certificate pins, or apply the defaults for its `targetSdkVersion` when it has none.
 * **Secrets, App Links, Task Hijacking**: Flag API keys and tokens in `<meta-data>`, list the `assetlinks.json` files behind `android:autoVerify`, and report `launchMode`, `taskAffinity` and `allowTaskReparenting` settings open to StrandHogg-style task hijacking.
 * **FileProvider Paths**: Read the FileProvider path files and flag `<root-path>` and whole-directory shares.
@@ -31,8 +31,8 @@ A high-performance static analysis utility designed to automate the discovery of
 * **Drozer and PoC Apps**: Generate Drozer commands for every component, deep link and provider, and a Kotlin snippet per component for a proof-of-concept app, with the `<queries>` and permissions its manifest needs (including declaring an undeclared permission first, for permission squatting).
 * **Release Diff**: Compare two releases with `--diff old.apk new.apk`: components added to, removed from or changed in the attack surface, deep links, permissions, flags, and new or resolved findings. `--fail-on` then fails only on new findings.
 * **Custom Permission Checks**: Read `<permission>` declarations and resolve the protection level of every permission guarding a component, so a component behind a `normal` permission (which any app can request) is flagged, and a custom permission the app uses but never declares is reported as a permission-squatting risk. System permissions such as `BIND_JOB_SERVICE` are recognized from the levels in the Android reference.
-* **Severity Ranking**: Every finding is `CRITICAL`, `WARN` or `INFO`, and components are sorted by it. The launcher activity and system-protected components are informational, and components of common SDKs (AndroidX, Firebase, Play services, Facebook...) are hidden unless asked for.
-* **CI Reports**: JSON, SARIF (for GitHub code scanning), Markdown and HTML reports, and `--fail-on` to fail a pipeline step on findings of a given severity.
+* **Review Priority**: Every finding is `REVIEW`, `CAUTION` or `INFO`: how soon it deserves a look, not how severe a vulnerability is. Components are sorted by it. The launcher activity and system-protected components are informational, and components of common SDKs (AndroidX, Firebase, Play services, Facebook...) are hidden unless asked for.
+* **CI Reports**: JSON, SARIF (for GitHub code scanning), Markdown and HTML reports, and `--fail-on` to fail a pipeline step on findings of a given review priority.
 
 ## **🚀 Installation**
 
@@ -92,7 +92,7 @@ Extras are found where the code reads them with a constant key, in the component
 $: AndroidManifestExplorer --diff app-1.4.apk app-1.5.apk
 ```
 
-Lists the components added to, removed from or changed in the attack surface (severity, protection, permissions, how it's exported, whether it's enabled), deep links added and removed, requested and declared permissions, app flags and SDK levels, and the findings the new release added or resolved. The two inputs can be of any kind. Filters apply to both, and the report formats work too (`-o diff.json`, `.md`, `.html`; `.sarif` holds the new findings).
+Lists the components added to, removed from or changed in the attack surface (review priority, protection, permissions, how it's exported, whether it's enabled), deep links added and removed, requested and declared permissions, app flags and SDK levels, and the findings the new release added or resolved. The two inputs can be of any kind. Filters apply to both, and the report formats work too (`-o diff.json`, `.md`, `.html`; `.sarif` holds the new findings).
 
 Several inputs can be scanned in one run, each with `-f` or `-d` or without an option; a report then holds all of them:
 
@@ -122,7 +122,7 @@ Other options:
 | `PATH ...` | Inputs of either kind without an option |
 | `-o FILE` | Save the report to `FILE`. The format follows `--format`, else the extension (`.json`, `.sarif`, `.md`, `.html`), else JSON. `-o -` writes it to stdout instead of the terminal view |
 | `--format json\|sarif\|md\|html` | Report format. Without `-o`, the report is written to stdout instead of the terminal view |
-| `--fail-on critical\|warn\|info` | Exit with status `3` if a finding has this severity or a higher one (with `--diff`, a finding the new release added) |
+| `--fail-on review\|caution\|info` | Exit with status `3` if a finding has this review priority or a higher one (with `--diff`, a finding the new release added). `critical` and `warn`, the names before 4.0.0, still work for `review` and `caution` |
 | `--diff OLD NEW` | Compare two releases instead of scanning |
 | `--drozer` | Show Drozer commands in the terminal view (the reports always have them) |
 | `--poc` | Show a Kotlin proof-of-concept snippet per component in the terminal view (the reports always have them) |
@@ -156,7 +156,7 @@ jobs:
       - name: Scan AndroidManifest.xml
         run: |
           pipx install AndroidManifestExplorer
-          AndroidManifestExplorer -f app/src/main/AndroidManifest.xml -o manifest.sarif -q --fail-on critical
+          AndroidManifestExplorer -f app/src/main/AndroidManifest.xml -o manifest.sarif -q --fail-on review
       - uses: github/codeql-action/upload-sarif@v4
         if: always()
         with:
@@ -167,7 +167,7 @@ To fail a pull request only on what it adds, compare the release build with the 
 
 ```yaml
       - name: Compare with the last release
-        run: AndroidManifestExplorer --diff last-release.apk app/build/outputs/apk/release/app-release.apk -o diff.md --fail-on warn
+        run: AndroidManifestExplorer --diff last-release.apk app/build/outputs/apk/release/app-release.apk -o diff.md --fail-on caution
 ```
 
 A source manifest doesn't include what libraries merge into it: to check the final one, scan the merged manifest that the build writes under `app/build/intermediates/`, or the apktool output of the release APK.
@@ -178,7 +178,7 @@ A source manifest doesn't include what libraries merge into it: to check the fin
 import AndroidManifestExplorer as ame
 
 result = ame.analyze("target_app.apk")                   # findings as a dict, nothing printed
-print(result["summary"])                                  # components shown, findings per severity
+print(result["summary"])                                  # components shown, findings per review priority
 print(ame.format_report(result, "sarif"))                 # or "json", "md", "html"
 ```
 
@@ -186,23 +186,23 @@ print(ame.format_report(result, "sarif"))                 # or "json", "md", "ht
 
 ## **📊 Technical Output Overview**
 
-The tool produces color-coded Rich terminal output organized into the following sections:
+The tool produces color-coded Rich terminal output organized into the following sections. Review priorities are shown in orange (`REVIEW`), yellow (`CAUTION`) and blue (`INFO`); red is kept for errors. On a 16-colour terminal, which has no orange, `REVIEW` is magenta.
 
 ### **App Findings**
 
-A severity-sorted table of the findings that aren't about one exported component (those are shown in the component's panel):
+A table of the findings that aren't about one exported component (those are shown in the component's panel), sorted by review priority, with the security context of each:
 
-| Severity | Rule | Finding |
+| Review Priority | Rule | Finding |
 |----------|------|---------|
-| CRITICAL | `debuggable` | `debuggable="true"`: enables ADB debugging, data extraction, and RCE |
-| CRITICAL | `allow-backup` | `allowBackup="true"` in an app targeting SDK 30 or lower: `adb backup` copies its data. WARN from SDK 31, where only cloud backup and device transfer copy it, and a level lower again when `dataExtractionRules` or `fullBackupContent` limit what's backed up |
-| CRITICAL | `hardcoded-secret` | AWS keys, private keys, Stripe, Slack, GitHub, Google OAuth or Mapbox secrets in `<meta-data>`. WARN for Google API keys and Facebook client tokens, INFO for a long value under a name such as `api_token` |
-| WARN | `cleartext-traffic` | Cleartext HTTP allowed: `usesCleartextTraffic="true"`, the network security config's base config, or the default for apps targeting SDK 27 or lower. INFO when it's allowed for some domains only |
-| WARN | `user-certificates` | User-installed CAs trusted: by the network security config, or by default when targeting SDK 23 or lower. INFO when only `debug-overrides` trusts them and the app isn't debuggable |
-| WARN | `expired-pin-set` | A `<pin-set>` past its `expiration` date, which Android no longer enforces |
-| WARN | `task-hijacking` | `launchMode="singleTask"` or `allowTaskReparenting="true"` without `taskAffinity=""` (StrandHogg). INFO when `minSdkVersion` is 30 or higher (fixed in Android 11), and for a custom `taskAffinity` alone |
-| WARN | `file-provider-root-path` | A FileProvider path file with `<root-path>`. `file-provider-broad-path` (INFO): a share of a whole directory (`path="."`) |
-| WARN | `shared-user-id` | `sharedUserId`: app shares a Linux UID with other packages (privilege escalation risk) |
+| REVIEW | `debuggable` | `debuggable="true"`: enables ADB debugging, data extraction, and RCE |
+| REVIEW | `allow-backup` | `allowBackup="true"` in an app targeting SDK 30 or lower: `adb backup` copies its data. CAUTION from SDK 31, where only cloud backup and device transfer copy it, and a level lower again when `dataExtractionRules` or `fullBackupContent` limit what's backed up |
+| REVIEW | `hardcoded-secret` | AWS keys, private keys, Stripe, Slack, GitHub, Google OAuth or Mapbox secrets in `<meta-data>`. CAUTION for Google API keys and Facebook client tokens, INFO for a long value under a name such as `api_token` |
+| CAUTION | `cleartext-traffic` | Cleartext HTTP allowed: `usesCleartextTraffic="true"`, the network security config's base config, or the default for apps targeting SDK 27 or lower. INFO when it's allowed for some domains only |
+| CAUTION | `user-certificates` | User-installed CAs trusted: by the network security config, or by default when targeting SDK 23 or lower. INFO when only `debug-overrides` trusts them and the app isn't debuggable |
+| CAUTION | `expired-pin-set` | A `<pin-set>` past its `expiration` date, which Android no longer enforces |
+| CAUTION | `task-hijacking` | `launchMode="singleTask"` or `allowTaskReparenting="true"` without `taskAffinity=""` (StrandHogg). INFO when `minSdkVersion` is 30 or higher (fixed in Android 11), and for a custom `taskAffinity` alone |
+| CAUTION | `file-provider-root-path` | A FileProvider path file with `<root-path>`. `file-provider-broad-path` (INFO): a share of a whole directory (`path="."`) |
+| CAUTION | `shared-user-id` | `sharedUserId`: app shares a Linux UID with other packages (privilege escalation risk) |
 | INFO | `app-links` | `android:autoVerify` filters, with the `https://<host>/.well-known/assetlinks.json` file to check for each host |
 | INFO | `network-security-config` | A network security config the tool couldn't read (an input without resources): review it |
 | INFO | `test-only` | `testOnly="true"`: test or debug APK |
@@ -229,22 +229,22 @@ Lists the permissions the app declares with `<permission>`, with their `android:
 
 ### **Attack Surface**
 
-One panel per exported or implicitly-exported component, color-coded by type and sorted by severity. The permission shown is the one Android enforces: the component's own `android:permission`, or the `<application android:permission>` it inherits (marked `(from <application>)`), with where it is defined and who can hold it.
+One panel per exported or implicitly-exported component, color-coded by type and sorted by review priority. The permission shown is the one Android enforces: the component's own `android:permission`, or the `<application android:permission>` it inherits (marked `(from <application>)`), with where it is defined and who can hold it.
 
-Each component gets a severity from the weakest permission that guards it (for providers, the weaker of the read and write sides):
+Each panel starts with the component's **exposure**, who can reach it, and gets a review priority from the weakest permission that guards it (for providers, the weaker of the read and write sides). Other findings about the component follow as **context**:
 
-| Severity | When |
+| Review Priority | When |
 |----------|------|
-| CRITICAL | No permission, or a `normal`-level one |
-| WARN | A `dangerous` or special-access permission, a custom permission the app doesn't declare, or one whose level is unknown |
+| REVIEW | No permission (`NONE (No permission required)`), or a `normal`-level one |
+| CAUTION | A `dangerous` or special-access permission, a custom permission the app doesn't declare, or one whose level is unknown |
 | INFO | A `signature` permission, a system permission such as `BIND_JOB_SERVICE` (labelled `system-protected`), or the launcher activity when it has no other intent filters |
 
-Components of common SDKs and support libraries are hidden by default, with a count at the end of the section; `--include-sdk` shows them, labelled `SDK`. The app's own package is never treated as an SDK. Disabled components (`android:enabled="false"`) are shown a severity level lower and labelled `disabled`: other apps can't enable them, but the app itself can at runtime.
+Components of common SDKs and support libraries are hidden by default, with a count at the end of the section; `--include-sdk` shows them, labelled `SDK`. The app's own package is never treated as an SDK. Disabled components (`android:enabled="false"`) are shown a review priority lower and labelled `disabled`: other apps can't enable them, but the app itself can at runtime.
 
 * 🟢 **Activities** (`am start -n`) — shows protecting permission, intent-filter actions/categories/MIME types, deep links with ready-to-run ADB commands, and MIME-type-only intents (e.g. `ACTION_SEND image/*`). Deep-link commands are quoted for both the host and the device shell, so URIs containing `?`, `&` or `'` arrive intact: `adb shell "am start -W -a android.intent.action.VIEW -d '<uri>' <package>"`.
 * 🔵 **Services** (`am startservice -n`, and `am start-foreground-service -n`) — shows protecting permission and trigger commands.
 * 🟣 **Receivers** (`am broadcast -n`) — shows protecting permission and a trigger command per action, marking the protected broadcasts only the system may send (`BOOT_COMPLETED`, `SMS_RECEIVED` and the rest of the platform's `<protected-broadcast>` list).
-* 🔴 **Providers** (`content query --uri`) — shows the read and write permissions separately (`android:readPermission` / `android:writePermission`, each falling back to `android:permission` and then to the application's), so a provider protected for reading but writable by any app stands out. Generates six payloads per authority:
+* 🩵 **Providers** (`content query --uri`) — shows the read and write permissions separately (`android:readPermission` / `android:writePermission`, each falling back to `android:permission` and then to the application's), so a provider protected for reading but writable by any app stands out. Generates six payloads per authority:
   - Plain query: `adb shell "content query --uri content://<authority>/"`
   - SQLi tests: `--where '1=1'`; `--where "'"`, whose SQL syntax error shows the input reaches the query unsanitized; and `--projection '* FROM sqlite_master--'`, which lists the database's tables
   - Path traversal tests: `content read` of the app's default SharedPreferences file through `../` segments, and again with them URL-encoded (`..%2F`) for providers that decode the path, such as with `Uri.getLastPathSegment()`
@@ -268,10 +268,10 @@ Where a command can't work as printed, the panel says why:
 
 ```json
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "tool": {
     "name": "AndroidManifestExplorer",
-    "version": "3.0.0"
+    "version": "4.0.0"
   },
   "package": "com.manifestexploitable.app",
   "app_version": {
@@ -360,8 +360,8 @@ Where a command can't work as printed, the panel says why:
   },
   "summary": {
     "components": 12,
-    "critical": 10,
-    "warn": 4,
+    "review": 10,
+    "caution": 4,
     "info": 5,
     "hidden": {
       "sdk": 1
@@ -370,7 +370,7 @@ Where a command can't work as printed, the panel says why:
   "findings": [
     {
       "rule_id": "debuggable",
-      "severity": "critical",
+      "review_priority": "review",
       "message": "Potential data extraction and RCE.",
       "flag": "debuggable",
       "value": true,
@@ -378,7 +378,7 @@ Where a command can't work as printed, the panel says why:
     },
     {
       "rule_id": "normal-permission",
-      "severity": "critical",
+      "review_priority": "review",
       "message": "Protected by com.manifestexploitable.app.ACCESS_ACCOUNTS, a normal-level permission: any app that requests it can start it.",
       "component": "com.manifestexploitable.app.AdminPanelActivity",
       "type": "activity",
@@ -391,7 +391,7 @@ Where a command can't work as printed, the panel says why:
       "name": "com.manifestexploitable.app.AdminPanelActivity",
       "exported_reason": "explicit",
       "enabled": true,
-      "severity": "critical",
+      "review_priority": "review",
       "protection": "normal",
       "rule_id": "normal-permission",
       "message": "Protected by com.manifestexploitable.app.ACCESS_ACCOUNTS, a normal-level permission: any app that requests it can start it.",
@@ -406,7 +406,7 @@ Where a command can't work as printed, the panel says why:
         "adb shell \"am start -n com.manifestexploitable.app/com.manifestexploitable.app.AdminPanelActivity\""
       ],
       "command_notes": [
-        "Needs com.manifestexploitable.app.ACCESS_ACCOUNTS. adb shell (uid 2000) holds some permissions apps can't get and lacks others, so the result from adb doesn't show what another app can do."
+        "Needs com.manifestexploitable.app.ACCESS_ACCOUNTS. adb shell (uid 2000) holds some permissions apps can't get and lacks others, and Drozer's agent holds only its own, so neither shows what another app can do."
       ],
       "drozer_commands": [
         "run app.activity.start --component com.manifestexploitable.app com.manifestexploitable.app.AdminPanelActivity"
@@ -418,7 +418,7 @@ Where a command can't work as printed, the panel says why:
       "name": "com.manifestexploitable.app.UserDataProvider",
       "exported_reason": "explicit",
       "enabled": true,
-      "severity": "critical",
+      "review_priority": "review",
       "protection": "none",
       "rule_id": "exported-without-permission",
       "message": "Exported provider with no write permission: any app can write it.",
@@ -454,6 +454,9 @@ Where a command can't work as printed, the panel says why:
           ]
         }
       ],
+      "command_notes": [
+        "Needs com.manifestexploitable.app.ACCESS_ACCOUNTS. adb shell and Drozer's agent usually don't hold it, so these commands fail with Permission Denial, and Drozer's scanners then report 'Not Vulnerable' without having tested. A PoC app that requests the permission can, if its level allows (see the PoC snippet)."
+      ],
       "poc_kotlin": "// PoC: query com.manifestexploitable.app.UserDataProvider from another app. Kotlin, inside an Activity of the PoC app.\n// Imports: android.net.Uri, android.util.Log\n// The PoC app's AndroidManifest.xml needs:\n//   <queries><package android:name=\"com.manifestexploitable.app\" /></queries>\n//   <uses-permission android:name=\"com.manifestexploitable.app.ACCESS_ACCOUNTS\" />\nval uri = Uri.parse(\"content://com.manifestexploitable.app.userdata/\")\ncontentResolver.query(uri, null, null, null, null)?.use { cursor ->\n    while (cursor.moveToNext()) {\n        val row = (0 until cursor.columnCount).joinToString {\n            \"${cursor.getColumnName(it)}=${runCatching { cursor.getString(it) }.getOrNull()}\"\n        }\n        Log.d(\"PoC\", row)\n    }\n}"
     }
   ]
@@ -464,9 +467,9 @@ Fields worth knowing:
 
 | Key | Meaning |
 |-----|---------|
-| `schema_version` | Version of this structure: `2` since AndroidManifestExplorer 2.3.0. It changes when a key is renamed, removed or changes type |
-| `summary` | Number of components shown, findings per severity, and components hidden by each filter (`sdk`, `prefix`, `type`, `protected`) |
-| `findings` | One entry per finding, most severe first: `rule_id`, `severity` (`critical`, `warn`, `info`), `message`, what it concerns (a `component` and its `type`, an app `flag`, or a `subject` such as `meta-data <name>` or `@xml/network_security_config`), its `value`, the resource `file` when it comes from one, and the `line` |
+| `schema_version` | Version of this structure: `3` since AndroidManifestExplorer 4.0.0. It changes when a key is renamed, removed or changes type |
+| `summary` | Number of components shown, findings per review priority (`review`, `caution`, `info`), and components hidden by each filter (`sdk`, `prefix`, `type`, `protected`) |
+| `findings` | One entry per finding, highest review priority first: `rule_id`, `review_priority` (`review`, `caution`, `info`), `message` (the security context), what it concerns (a `component` and its `type`, an app `flag`, or a `subject` such as `meta-data <name>` or `@xml/network_security_config`), its `value`, the resource `file` when it comes from one, and the `line` |
 | `permissions.requested` | Every permission the app requests, in manifest order |
 | `permissions.declared` | The app's `<permission>` elements, with `protectionLevel` as written and `protection`, the level it maps to |
 | `permissions.used` | Every permission guarding a component shown: `origin` (`app`, `system` or `undeclared`), level and the components it protects |
@@ -475,7 +478,7 @@ Fields worth knowing:
 | `sdk` | `minSdkVersion`, `targetSdkVersion` and where they were read from (`uses-sdk`, `apktool.yml`, `command line`) |
 | `special_permissions`, `permission_max_sdk` | Special-access permissions requested, and any `android:maxSdkVersion` limits |
 | `exported_reason` | Why a component is reachable: `explicit`, `intent-filter` or `sdk-default` |
-| `severity`, `protection`, `rule_id`, `message` | The component's risk. `protection` is the weakest permission guarding it: `none`, `normal`, `undeclared`, `dangerous`, `appop` (special access), `unknown` or `signature` |
+| `review_priority`, `protection`, `rule_id`, `message` | The component's exposure: who can reach it. `protection` is the weakest permission guarding it: `none`, `normal`, `undeclared`, `dangerous`, `appop` (special access), `unknown` or `signature` |
 | `enabled`, `sdk`, `launcher`, `line` | Whether the component is enabled in the manifest, belongs to a common SDK, or is a launcher activity, and its line in the manifest |
 | `adb_commands`, `command_notes` | Every command that reaches the component, and why some of them may not work as printed. `adb_command` is the first |
 | `extras` | Only with smali: the extras the component reads, each with `name`, `type` (`String`, `int`, `Parcelable`...) and `source` (smali file and line) |
@@ -487,13 +490,28 @@ Fields worth knowing:
 | `deep_links[].has_default_category` | `false` means implicit intents can't reach the filter, so the command names the component |
 | `deep_links[].auto_verify`, `assetlinks_url` | Whether the filter has `android:autoVerify="true"`, and for its `https` hosts the `assetlinks.json` Android checks |
 
+Changes in schema 3 (4.0.0): findings are review priorities, observations to validate rather than vulnerability severities. Nothing else changed in the analysis: every finding keeps its level.
+
+| Before (schema 2) | Schema 3 |
+|---|---|
+| `severity` on findings, components and diff entries | `review_priority` |
+| `critical` | `review` |
+| `warn` | `caution` |
+| `info` | `info` |
+| `summary.critical`, `summary.warn` (and the diff's `findings_added`) | `summary.review`, `summary.caution` |
+| `severity` in a diff's `changes` | `review_priority` |
+| SARIF `security-severity` scores (9.0 / 5.0 / 2.0) | removed; levels are `warning` (review), `note` (caution, info), and each rule and result has a `review-priority` property |
+| `--fail-on critical` / `--fail-on warn` | `--fail-on review` / `--fail-on caution` (the old names still work, with a deprecation note on stderr) |
+
+For a `jq` filter, `select(.severity == "critical")` becomes `select(.review_priority == "review")`.
+
 Additions in 3.0.0, still schema 2: `app_version`, `input.smali`, `permissions.requested`, and on components `extras` (with smali), `drozer_commands`, `poc_kotlin`, `commands[].drozer` and `deep_links[].drozer_command`. Nothing was renamed or removed.
 
 `--diff` writes a different object, with `"kind": "diff"`: `old` and `new` (package and `app_version`), `summary` (counts), `components` (`added`, `removed`, and `changed` with each field's `[old, new]` values), `deep_links`, `permissions` (`requested` and `declared`), `app_flags` and `sdk` (changed values as `[old, new]`), and `findings` (`added` and `removed`, as in a scan).
 
-Additions in 2.4.0, still schema 2: `input`; components' `enabled`, `adb_commands` and `command_notes`; the new provider commands; `auto_verify` and `assetlinks_url` on deep links; findings' `subject`, `value` and `file`. Disabled components are now listed instead of skipped, the commands are quoted for both shells, and severities of some findings follow `targetSdkVersion`, so a finding's `severity` can differ from its rule's default. With several inputs the JSON report is a list of these objects, and the SARIF report has one run with all their results.
+Additions in 2.4.0, still schema 2: `input`; components' `enabled`, `adb_commands` and `command_notes`; the new provider commands; `auto_verify` and `assetlinks_url` on deep links; findings' `subject`, `value` and `file`. Disabled components are now listed instead of skipped, the commands are quoted for both shells, and the levels of some findings follow `targetSdkVersion`, so a finding's level (`review_priority` since schema 3) can differ from its rule's default. With several inputs the JSON report is a list of these objects, and the SARIF report has one run with all their results.
 
-Changes in schema 2 (2.3.0) from the earlier output: `app_flags` and `grantUriPermissions` hold booleans instead of `"true"`/`"false"` strings, components are sorted by severity, SDK components are left out unless `--include-sdk` is given, and `schema_version`, `tool`, `permissions`, `summary`, `findings` and the per-component risk fields are new.
+Changes in schema 2 (2.3.0) from the earlier output: `app_flags` and `grantUriPermissions` hold booleans instead of `"true"`/`"false"` strings, components are sorted by level, SDK components are left out unless `--include-sdk` is given, and `schema_version`, `tool`, `permissions`, `summary`, `findings` and the per-component exposure fields are new.
 
 The other formats carry the same findings: `.sarif` for code scanning (each finding points at its line in the manifest, or in the resource file it comes from), `.md` for a report to read or attach to a pull request, and `.html` for the terminal view as a standalone page.
 
