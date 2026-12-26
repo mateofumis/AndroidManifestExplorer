@@ -88,6 +88,8 @@ From a folder, the tool also reads `apktool.yml` (SDK levels and app version), `
 
 Extras are found where the code reads them with a constant key, in the component's class and its inner classes: a key built at runtime, or read in a helper class or a base class, isn't found. Neither is code that isn't in the APK's own DEX files: a packed app's, or a dynamic feature's in a split APK. DEX and smali give the same extras.
 
+DEX files are treated as untrusted input: the work to follow their code, their size and their number are limited, far above what an app needs. When a file is damaged or a limit is reached, the scan continues and a note says that extras may be missing.
+
 ### **3. Compare two releases**
 
 ```bash

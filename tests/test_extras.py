@@ -7,12 +7,14 @@ fixtures/extras.apk is fixtures/extras/ built with aapt2 and smali 2.5.2 (the so
     zip -X extras.apk classes.dex classes2.dex
 Rebuild it whenever the folder changes.
 """
+import io
 import random
 import shlex
 import struct
 import zipfile
 
 import pytest
+from rich.console import Console
 
 import AndroidManifestExplorer as ame
 from conftest import FIXTURES, SAMPLE, device_args
@@ -171,6 +173,199 @@ def test_code_read_over_and_over_is_refused(dexes):
     struct.pack_into("<I", data, code + 12, len(data) + 1)
     with pytest.raises(ValueError, match="bad code size"):
         ame.DexFile(bytes(data)).extras(transfer)
+
+
+def uleb(value):
+    out = b""
+    while value > 0x7f:
+        out, value = out + bytes([value & 0x7f | 0x80]), value >> 7
+    return out + bytes([value])
+
+
+GETTER = b"getStringExtra"
+CONST, INVOKE = 0x1a, 0x6e          # const-string v0, invoke-virtual {v1, v0}
+
+
+def read_key(key):
+    """Code that reads an extra: the string with this index, through method 0."""
+    return [CONST, key, INVOKE | 0x2000, 0, 0x0001]
+
+
+def make_dex(code, classes=(b"La;",), keys=(b"key",), handlers=(), methods=1, names=(GETTER,), calls=None):
+    """A minimal DEX file whose classes all share one class_data_item: methods times the same code.
+
+    code is given the index of the first key. handlers cover all of it. names are the Intent methods.
+    """
+    intent = b"Landroid/content/Intent;"
+    strings = sorted({*classes, intent, *names, *keys})
+    index = {text: i for i, text in enumerate(strings)}
+    types = sorted(index[t] for t in (*classes, intent))
+    called = [(types.index(index[intent]), 0, index[name]) for name in (calls or names)]
+    code = [*code(index[keys[0]]), 0x0e]
+    strings_at = 112
+    types_at = strings_at + 4 * len(strings)
+    methods_at = types_at + 4 * len(types)
+    classes_at = methods_at + 8 * len(called)
+    data_at = classes_at + 32 * len(classes)
+    item = struct.pack("<4H2I", 2, 0, 2, 1 if handlers else 0, 0, len(code)) + struct.pack(f"<{len(code)}H", *code)
+    if handlers:
+        count = signed_leb(len(handlers))
+        item += b"\0\0" * (len(code) % 2) + struct.pack("<IHH", 0, len(code) - 1, 0) + count
+        item += b"".join(uleb(0) + uleb(at) for at in handlers)
+    data = item + uleb(0) * 2 + uleb(methods) + uleb(0) + (uleb(0) * 2 + uleb(data_at)) * methods
+    offsets, texts = [], b""
+    for text in strings:
+        offsets.append(data_at + len(data) + len(texts))
+        texts += uleb(len(text)) + text + b"\0"
+    header = bytearray(112)
+    header[:8] = b"dex\n035\0"
+    struct.pack_into("<I", header, 40, 0x12345678)
+    struct.pack_into("<12I", header, 56, len(strings), strings_at, len(types), types_at, 0, 0, 0, 0,
+                     len(called), methods_at, len(classes), classes_at)
+    return b"".join([header, struct.pack(f"<{len(offsets)}I", *offsets), struct.pack(f"<{len(types)}I", *types),
+                     *(struct.pack("<HHI", *method) for method in called),
+                     *(struct.pack("<8I", types.index(index[c]), 0, 0, 0, 0, 0, data_at + len(item), 0)
+                       for c in classes), data, texts])
+
+
+def signed_leb(value):
+    out = b""
+    while value > 0x3f:
+        out, value = out + bytes([value & 0x7f | 0x80]), value >> 7
+    return out + bytes([value])
+
+
+def scan(*files, work=ame._MAX_WORK, class_names=("a",)):
+    """(DexIndex after reading the files, work it took)."""
+    data = {f"classes{i or ''}.dex": file for i, file in zip((0, *range(2, len(files) + 1)), files)}
+    index = ame.DexIndex(data, data.get)
+    index._budget = ame._Budget(work)
+    index.load(class_names)
+    return index, work - index._budget.left
+
+
+def test_made_dex_is_read():
+    index, _ = scan(make_dex(read_key, handlers=[5]))
+    assert [(x["name"], x["type"]) for x in index.extras("a")] == [("key", "String")]
+    assert index.notes() == []
+
+
+CRAFTED = {
+    # Each doubles with n, and so would the work of the other half: n * n steps if they weren't charged.
+    "exception handlers": lambda n: make_dex(lambda key: [0] * n + read_key(key), handlers=[n] * n),
+    "shared class data": lambda n: make_dex(read_key, [b"La;"] + [b"La$%05d;" % i for i in range(n)], methods=n),
+    "switch targets": lambda n: make_dex(lambda key: [
+        *[unit for i in range(n) for unit in (0x2b, 3 * (n - i) + 6, 0)], *read_key(key), 0x0e,
+        0x0100, n, 0, 0, *[3, 0] * n]),
+}
+
+
+@pytest.mark.parametrize("name", CRAFTED)
+def test_crafted_dex_runs_out_of_work(name):
+    """Small files whose code takes ages to follow stop the search for extras, not the scan."""
+    index, _ = scan(CRAFTED[name](400), work=20_000)
+    assert index.notes() == [ame._OUT_OF_WORK_NOTE]
+    assert isinstance(index.extras("a"), list)
+
+
+def test_crafted_method_names_are_not_decoded(monkeypatch):
+    decoded = []
+    monkeypatch.setattr(ame, "_from_mutf8", lambda raw: decoded.append(len(raw)) or raw.decode())
+    index, _ = scan(make_dex(read_key, names=(GETTER, b"z" * 100_000), calls=[GETTER] + [b"z" * 100_000] * 500))
+    assert len(index.extras("a")) == 1 and sum(decoded) < 1000
+
+
+def test_budget_is_shared_by_the_files_of_an_app():
+    files = [make_dex(lambda key: [0] * 500 + read_key(key), classes=(b"L%c;" % c,)) for c in b"abcdefghij"]
+    _, work = scan(files[0])
+    index, _ = scan(*files, work=5 * work, class_names="abcdefghij")
+    assert index.extras("a") and not index.extras("j") and index.notes() == [ame._OUT_OF_WORK_NOTE]
+
+
+def test_damage_does_not_use_up_the_budget(dexes):
+    """A bad size in one class can't hide the extras of the others."""
+    bad = bytearray(make_dex(read_key))
+    size_at = bad.index(struct.pack("<I", 6) + struct.pack("<H", CONST))
+    struct.pack_into("<I", bad, size_at, 0xffffffff)
+    index, work = scan(bytes(bad), make_dex(read_key, classes=(b"Lb;",)), class_names=("a", "b"))
+    assert index.extras("a") == [] and len(index.extras("b")) == 1 and work < 1000
+    assert index.notes() == ["classes.dex has damaged code: intent extras may be missing."]
+
+
+def test_jump_out_of_the_method_is_damage():
+    index, _ = scan(make_dex(lambda key: [*read_key(key), 0x8028]))      # goto -128
+    assert index.extras("a") == [] and "damaged code" in index.notes()[0]
+
+
+def test_keys_per_register_are_limited():
+    """Code that jumps to one getter with thousands of different keys doesn't give them all."""
+    def code(key, n=100):
+        # if-eqz v1 (to the next block), const-string v0, goto/16 the getter
+        blocks = [unit for i in range(n) for unit in (0x0138, 6, CONST, key + i, 0x29, 6 * (n - i) - 4)]
+        return [*blocks, INVOKE | 0x2000, 0, 0x0001]
+    index, _ = scan(make_dex(code, keys=[b"key%03d" % i for i in range(100)]))
+    assert 2 <= len(index.extras("a")) <= ame._MAX_KEYS and index.notes() == []
+
+
+def test_large_honest_dex_is_read_in_full():
+    """An app far larger than usual keeps every extra, with most of the budget to spare."""
+    keys = [b"key%04d" % i for i in range(300)]
+    names = ["com.example.C%03d" % i for i in range(100)]
+    files = [make_dex(lambda key: [unit for i in range(300) for unit in [*read_key(key + i), 0x0138, 2]],
+                      classes=[b"L%s;" % n.replace(".", "/").encode() for n in names], keys=keys, handlers=[0, 5])] * 4
+    index, work = scan(*files, class_names=names)
+    assert all(len(index.extras(name)) == 300 for name in names)
+    assert index.notes() == [] and work < ame._MAX_WORK / 10
+
+
+def test_dex_file_names_and_limits(monkeypatch):
+    made = make_dex(read_key)
+    files = {name: made for name in ("classes2.dex", "classes.dex", "classes10.dex", "classes3.dex", "classes4.dex",
+                                     "classes1.dex", "classes02.dex", "classes" + "1" * 5000 + ".dex",
+                                     "classes\u0663.dex", "lib/classes5.dex")}
+    index = ame.DexIndex(files, files.get)
+    assert index.files == ["classes.dex", "classes2.dex", "classes3.dex", "classes4.dex", "classes10.dex"]
+    monkeypatch.setattr(ame, "_MAX_DEX_TOTAL", len(made))
+    index.load(["a"])
+    assert index and len(index.extras("a")) == 1
+    assert index.notes() == ["classes2.dex, classes3.dex, classes4.dex and 1 more wasn't read (too much code): "
+                             "intent extras may be missing."]
+
+
+def test_dex_file_without_permission():
+    def denied(name):
+        raise PermissionError(13, "Permission denied")
+    index = ame.DexIndex(["classes.dex"], denied)
+    index.load(["a"])
+    assert not index and "couldn't be read" in index.notes()[0]
+
+
+def test_crafted_smali_runs_out_of_work(tmp_path):
+    n = 300
+    text = (".class public La;\n.method public a()V\n:s\n" + "nop\n" * n + ":e\n"
+            + "".join(f".catchall {{:s .. :e}} :h{i}\n:h{i}\nnop\n" for i in range(n))
+            + "invoke-virtual {v0}, Landroid/content/Intent;->getExtras()Landroid/os/Bundle;\n.end method\n")
+    (tmp_path / "smali").mkdir()
+    (tmp_path / "smali" / "a.smali").write_text(text)
+    index = ame.SmaliIndex(tmp_path)
+    index._budget = ame._Budget(20_000)
+    assert index.extras("a") == [] and index.notes() == [ame._OUT_OF_WORK_NOTE]
+
+
+def test_control_characters_are_escaped_in_the_terminal(tmp_path):
+    key = "k\x1b[2J\x9b1m\nx"
+    (tmp_path / "AndroidManifest.xml").write_text(
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="b"><application>'
+        '<activity android:name="a" android:exported="true"/></application></manifest>')
+    (tmp_path / "classes.dex").write_bytes(make_dex(read_key, classes=(b"Lb/a;",), keys=(key.encode(),)))
+    result = ame.analyze(tmp_path)
+    out = io.StringIO()
+    ame.render(result, Console(file=out, width=300), show=("drozer", "poc"))
+    shown = out.getvalue()
+    assert "\x1b" not in shown and "\x9b" not in shown
+    assert r"k\x1b[2J\x9b1m\x0ax" in shown and r"k\u001b[2J\u009b1m\nx" in shown
+    [entry] = result["attack_surface"]
+    assert entry["extras"][0]["name"] == key         # the data keeps the key as it is
 
 
 def test_inputs_without_code_have_no_extras_key():
