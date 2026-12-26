@@ -2,7 +2,7 @@
   "schema_version": 3,
   "tool": {
     "name": "AndroidManifestExplorer",
-    "version": "4.0.0"
+    "version": "4.1.0"
   },
   "package": "com.manifestexploitable.app",
   "app_version": {
@@ -12,7 +12,8 @@
   "input": {
     "kind": "xml",
     "resources": false,
-    "smali": false
+    "smali": false,
+    "dex": false
   },
   "sdk": {
     "minSdkVersion": 21,

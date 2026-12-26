@@ -1,5 +1,16 @@
-"""Issue #13: intent extras read in smali, Drozer commands and Kotlin PoC snippets."""
+"""Issue #13: intent extras read in smali or DEX, Drozer commands and Kotlin PoC snippets.
+
+fixtures/extras.apk is fixtures/extras/ built with aapt2 and smali 2.5.2 (the source of its classes*.dex):
+    aapt2 link -I android.jar --manifest tests/fixtures/extras/AndroidManifest.xml -o extras.apk
+    smali assemble tests/fixtures/extras/smali -o classes.dex
+    smali assemble tests/fixtures/extras/smali_classes2 -o classes2.dex
+    zip -X extras.apk classes.dex classes2.dex
+Rebuild it whenever the folder changes.
+"""
+import random
 import shlex
+import struct
+import zipfile
 
 import pytest
 
@@ -7,12 +18,13 @@ import AndroidManifestExplorer as ame
 from conftest import FIXTURES, SAMPLE, device_args
 
 EXTRAS = FIXTURES / "extras"
+EXTRAS_APK = FIXTURES / "extras.apk"
 
 
 @pytest.fixture(scope="module")
 def surface():
     result = ame.to_json(ame.analyze(EXTRAS))
-    assert result["input"] == {"kind": "xml", "resources": False, "smali": True}
+    assert result["input"] == {"kind": "xml", "resources": False, "smali": True, "dex": False}
     return {e["name"].rsplit(".", 1)[-1]: e for e in result["attack_surface"]}
 
 
@@ -38,7 +50,130 @@ def test_extras_from_smali(surface):
     assert surface["NoSmaliActivity"]["extras"] == []
 
 
-def test_inputs_without_smali_have_no_extras_key():
+BRANCH_EXTRAS = [("mode", "int"), ("level", "int"), ("new_id", "String"), ("old_id", "String"),
+                 ("fallback", "String"), ("key \U0001f511", "String")]
+
+
+def test_keys_follow_branches(surface):
+    # Keys set before a switch, by either side of an if, and before an exception. The string that
+    # another case puts in the same register isn't a key.
+    assert extras(surface["BranchActivity"]) == BRANCH_EXTRAS
+
+
+def test_smali_methods_without_code_or_with_odd_labels():
+    getter = ('const-string v1, "k"\ninvoke-virtual {v0, v1}, '
+              'Landroid/content/Intent;->getStringExtra(Ljava/lang/String;)Ljava/lang/String;\n')
+    text = ('.method abstract a()V\n.annotation runtime LExtra;\nreturnValue = "x"\n.end annotation\n.end method\n'
+            '.method b()V\n.annotation runtime LExtra;\nreturnValue = "x"\n.end annotation\n'
+            f'if-eqz v0, :missing\n{getter}packed-switch v0, :nowhere\n.catch broken\n.end method\n')
+    assert [(key, value_type) for key, value_type, _ in ame.extras_in_smali(text)] == [("k", "String")]
+
+
+def without_input(result):
+    """The JSON result without what depends on where the code was read."""
+    data = ame.to_json(result)
+    data.pop("input")
+    for entry in data["attack_surface"]:
+        for extra in entry.get("extras", []):
+            extra.pop("source")
+    return data
+
+
+def test_dex_gives_the_same_result_as_smali():
+    result = ame.analyze(EXTRAS_APK)
+    assert result["input"] == {"kind": "apk", "resources": True, "smali": False, "dex": True}
+    assert result["_notes"] == []
+    assert without_input(result) == without_input(ame.analyze(EXTRAS))
+    sources = {x["name"]: x["source"] for e in result["attack_surface"] for x in e.get("extras", [])}
+    assert sources["account"] == "classes.dex:com.example.extras.TransferActivity.onCreate"
+    assert sources["receipt"] == "classes.dex:com.example.extras.TransferActivity$onCreate$1.run"
+    assert sources["token"] == "classes2.dex:com.example.extras.SyncService.onStartCommand"
+
+
+def test_dex_next_to_the_manifest(tmp_path):
+    zipfile.ZipFile(EXTRAS_APK).extractall(tmp_path)
+    result = ame.analyze(tmp_path)          # an unzipped APK
+    assert result["input"] == {"kind": "binary-xml", "resources": True, "smali": False, "dex": True}
+    assert without_input(result) == without_input(ame.analyze(EXTRAS))
+    (tmp_path / "AndroidManifest.xml").write_bytes((EXTRAS / "AndroidManifest.xml").read_bytes())
+    result = ame.analyze(tmp_path)          # apktool d -s
+    assert result["input"]["dex"] and without_input(result) == without_input(ame.analyze(EXTRAS))
+
+
+def test_dex_in_a_bundle(tmp_path):
+    path = tmp_path / "app.apks"
+    with zipfile.ZipFile(path, "w") as z:
+        z.write(EXTRAS_APK, "splits/base-master.apk")
+    assert without_input(ame.analyze(path)) == without_input(ame.analyze(EXTRAS))
+
+
+def dex_apk(tmp_path, **files):
+    """extras.apk with these DEX files instead of its own."""
+    path = tmp_path / "app.apk"
+    with zipfile.ZipFile(EXTRAS_APK) as old, zipfile.ZipFile(path, "w") as new:
+        new.writestr("AndroidManifest.xml", old.read("AndroidManifest.xml"))
+        for name, data in files.items():
+            new.writestr(f"{name}.dex", data)
+    return path
+
+
+@pytest.fixture(scope="module")
+def dexes():
+    with zipfile.ZipFile(EXTRAS_APK) as z:
+        return z.read("classes.dex"), z.read("classes2.dex")
+
+
+def names(result):
+    return {e["name"].rsplit(".", 1)[-1]: extras(e) for e in result["attack_surface"]}
+
+
+def test_unreadable_dex_is_noted(tmp_path, dexes):
+    result = ame.analyze(dex_apk(tmp_path, classes=b"encrypted", classes2=dexes[1]))
+    assert result["_notes"] == ["classes.dex couldn't be read: intent extras may be missing."]
+    assert names(result)["SyncService"] == [("token", "String")] and names(result)["TransferActivity"] == []
+    # None could be read: that isn't the same as components that read no extras.
+    container = b"dex\n041\0" + dexes[0][8:]
+    result = ame.analyze(dex_apk(tmp_path, classes=container))
+    assert result["input"]["dex"] is False and len(result["_notes"]) == 1
+    assert all("extras" not in e for e in result["attack_surface"])
+
+
+def test_first_definition_of_a_class_wins(tmp_path, dexes):
+    decoy = dexes[0].replace(b"\x07account\0", b"\x07accounx\0")
+    assert decoy != dexes[0]
+    path = dex_apk(tmp_path, classes=dexes[0], classes1=decoy, classes3=decoy, classes2=dexes[1])
+    assert names(ame.analyze(path)) == names(ame.analyze(EXTRAS_APK))
+
+
+def test_mutated_dex_never_crashes(dexes):
+    """Random damage gives fewer or other extras, never a crash or an endless loop."""
+    rng = random.Random(2024)
+    classes = [f"com.example.extras.{name}" for name in names(ame.analyze(EXTRAS_APK))]
+    for i in range(600):
+        data = bytearray(dexes[i % 2])
+        for _ in range(rng.randint(1, 10)):
+            at = rng.randrange(len(data))
+            if rng.random() < 0.8:
+                data[at] = rng.randrange(256)
+            else:
+                del data[at:at + rng.randint(1, 48)]
+        index = ame.DexIndex(["classes.dex"], lambda _: bytes(data))
+        index.load(classes)
+        assert all(isinstance(index.extras(c), list) for c in classes)
+
+
+def test_code_read_over_and_over_is_refused(dexes):
+    """A code_item that claims a size no honest file has is refused before it's read."""
+    dex = ame.DexFile(dexes[0])
+    [transfer, _] = dex.class_types("com.example.extras.TransferActivity")
+    _, code = next(dex._methods(dex.classes[transfer]))
+    data = bytearray(dexes[0])
+    struct.pack_into("<I", data, code + 12, len(data) + 1)
+    with pytest.raises(ValueError, match="bad code size"):
+        ame.DexFile(bytes(data)).extras(transfer)
+
+
+def test_inputs_without_code_have_no_extras_key():
     for entry in ame.analyze(SAMPLE)["attack_surface"]:
         assert "extras" not in entry
 
