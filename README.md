@@ -27,7 +27,7 @@ A high-performance static analysis utility designed to automate the discovery of
 * **Secrets, App Links, Task Hijacking**: Flag API keys and tokens in `<meta-data>`, list the `assetlinks.json` files behind `android:autoVerify`, and report `launchMode`, `taskAffinity` and `allowTaskReparenting` settings open to StrandHogg-style task hijacking.
 * **FileProvider Paths**: Read the FileProvider path files and flag `<root-path>` and whole-directory shares.
 * **Malware Triage**: Point out accessibility services, notification listeners, device admin receivers, SMS receivers, and requests to install packages or draw over other apps.
-* **Intent Extras**: In an apktool folder, read each component's smali for the extras it reads (`getStringExtra`, `getIntExtra`, Bundle getters after `getExtras()`, and the rest), and add them to every command (`--es`, `--ei`, `--ez`...).
+* **Intent Extras**: Read each component's code, straight from the APK's DEX files or from apktool's smali, for the extras it reads (`getStringExtra`, `getIntExtra`, Bundle getters after `getExtras()`, and the rest), and add them to every command (`--es`, `--ei`, `--ez`...).
 * **Drozer and PoC Apps**: Generate Drozer commands for every component, deep link and provider, and a Kotlin snippet per component for a proof-of-concept app, with the `<queries>` and permissions its manifest needs (including declaring an undeclared permission first, for permission squatting).
 * **Release Diff**: Compare two releases with `--diff old.apk new.apk`: components added to, removed from or changed in the attack surface, deep links, permissions, flags, and new or resolved findings. `--fail-on` then fails only on new findings.
 * **Custom Permission Checks**: Read `<permission>` declarations and resolve the protection level of every permission guarding a component, so a component behind a `normal` permission (which any app can request) is flagged, and a custom permission the app uses but never declares is reported as a permission-squatting risk. System permissions such as `BIND_JOB_SERVICE` are recognized from the levels in the Android reference.
@@ -73,7 +73,9 @@ $: pipx install AndroidManifestExplorer
 $: AndroidManifestExplorer -f target_app.apk
 ```
 
-`-f` also takes split-APK bundles (`.apks`, `.xapk`: the base APK is read), a binary `AndroidManifest.xml` unzipped from an APK (with `resources.arsc` next to it, resources are read too), or a decoded one. Android App Bundles (`.aab`) store the manifest as protobuf: build APKs from them with `bundletool` first.
+The APK's `classes*.dex` files are read too, to find the intent extras each component reads: there's no need to decode it with apktool first.
+
+`-f` also takes split-APK bundles (`.apks`, `.xapk`: the base APK is read), a binary `AndroidManifest.xml` unzipped from an APK (with `resources.arsc` and the `classes*.dex` files next to it, resources and extras are read too), or a decoded one. Android App Bundles (`.aab`) store the manifest as protobuf: build APKs from them with `bundletool` first.
 
 ### **2. Or scan apktool output**
 
@@ -82,9 +84,11 @@ $: apktool d target_app.apk -o output_dir
 $: AndroidManifestExplorer -d output_dir
 ```
 
-From a folder, the tool also reads `apktool.yml` (SDK levels and app version), `res/` (the network security config, FileProvider paths, and `@string`/`@bool` values), and the `smali*` folders, to find the intent extras each component reads. Decode without `-s` to keep the smali. `-f output_dir/AndroidManifest.xml` does the same.
+From a folder, the tool also reads `apktool.yml` (SDK levels and app version), `res/` (the network security config, FileProvider paths, and `@string`/`@bool` values), and the `smali*` folders for the intent extras (or the `classes*.dex` files, when decoded with `-s`). `-f output_dir/AndroidManifest.xml` does the same.
 
-Extras are found where the code reads them with a constant key, in the component's class and its inner classes: a key built at runtime, or read in a helper class or a base class, isn't found. An APK on its own has DEX bytecode, not smali, so extras need an apktool folder.
+Extras are found where the code reads them with a constant key, in the component's class and its inner classes: a key built at runtime, or read in a helper class or a base class, isn't found. Neither is code that isn't in the APK's own DEX files: a packed app's, or a dynamic feature's in a split APK. DEX and smali give the same extras.
+
+DEX files are treated as untrusted input: the work to follow their code, their size and their number are limited, far above what an app needs. When a file is damaged or a limit is reached, the scan continues and a note says that extras may be missing.
 
 ### **3. Compare two releases**
 
@@ -250,7 +254,7 @@ Components of common SDKs and support libraries are hidden by default, with a co
   - Path traversal tests: `content read` of the app's default SharedPreferences file through `../` segments, and again with them URL-encoded (`..%2F`) for providers that decode the path, such as with `Uri.getLastPathSegment()`
   - Warns if `grantUriPermissions="true"` is set or `<path-permission>` elements are present.
 
-Every panel also lists the **extras** the component reads, when the input is an apktool folder with smali. With `--drozer`, panels show **Drozer** commands: `app.activity.start`, `app.service.start` or `app.broadcast.send` with the component, action, categories and extras, `app.activity.start --data-uri` for deep links (naming the component, since Drozer can't limit an implicit intent to one package), and for providers `app.provider.query` (plain, `--selection "'"` and a `sqlite_master` projection), `app.provider.read` with path traversal, and `scanner.provider.injection` and `scanner.provider.traversal`. With `--poc`, they show a **Kotlin snippet** for a proof-of-concept app: an explicit intent with the action, categories and extras (or a `contentResolver.query()` for a provider), and the lines its manifest needs: `<queries>` for package visibility, and `<uses-permission>` for the permission guarding the component, or a `<permission>` declaration first when the app doesn't declare it.
+Every panel also lists the **extras** the component reads, when the input has its code (an APK, or an apktool folder). With `--drozer`, panels show **Drozer** commands: `app.activity.start`, `app.service.start` or `app.broadcast.send` with the component, action, categories and extras, `app.activity.start --data-uri` for deep links (naming the component, since Drozer can't limit an implicit intent to one package), and for providers `app.provider.query` (plain, `--selection "'"` and a `sqlite_master` projection), `app.provider.read` with path traversal, and `scanner.provider.injection` and `scanner.provider.traversal`. With `--poc`, they show a **Kotlin snippet** for a proof-of-concept app: an explicit intent with the action, categories and extras (or a `contentResolver.query()` for a provider), and the lines its manifest needs: `<queries>` for package visibility, and `<uses-permission>` for the permission guarding the component, or a `<permission>` declaration first when the app doesn't declare it.
 
 #### About the `adb` commands
 
@@ -271,7 +275,7 @@ Where a command can't work as printed, the panel says why:
   "schema_version": 3,
   "tool": {
     "name": "AndroidManifestExplorer",
-    "version": "4.0.0"
+    "version": "4.1.0"
   },
   "package": "com.manifestexploitable.app",
   "app_version": {
@@ -281,7 +285,8 @@ Where a command can't work as printed, the panel says why:
   "input": {
     "kind": "xml",
     "resources": false,
-    "smali": false
+    "smali": false,
+    "dex": false
   },
   "sdk": {
     "minSdkVersion": 21,
@@ -473,7 +478,7 @@ Fields worth knowing:
 | `permissions.requested` | Every permission the app requests, in manifest order |
 | `permissions.declared` | The app's `<permission>` elements, with `protectionLevel` as written and `protection`, the level it maps to |
 | `permissions.used` | Every permission guarding a component shown: `origin` (`app`, `system` or `undeclared`), level and the components it protects |
-| `input` | The kind of input (`xml`, `apktool`, `binary-xml`, `apk`, `apks`, `xapk`, `bundle`), and whether its resources and smali could be read |
+| `input` | The kind of input (`xml`, `apktool`, `binary-xml`, `apk`, `apks`, `xapk`, `bundle`), and whether its resources (`resources`) and code (`smali` or `dex`) could be read |
 | `app_version` | `versionCode` and `versionName`, from the manifest or `apktool.yml` |
 | `sdk` | `minSdkVersion`, `targetSdkVersion` and where they were read from (`uses-sdk`, `apktool.yml`, `command line`) |
 | `special_permissions`, `permission_max_sdk` | Special-access permissions requested, and any `android:maxSdkVersion` limits |
@@ -481,7 +486,7 @@ Fields worth knowing:
 | `review_priority`, `protection`, `rule_id`, `message` | The component's exposure: who can reach it. `protection` is the weakest permission guarding it: `none`, `normal`, `undeclared`, `dangerous`, `appop` (special access), `unknown` or `signature` |
 | `enabled`, `sdk`, `launcher`, `line` | Whether the component is enabled in the manifest, belongs to a common SDK, or is a launcher activity, and its line in the manifest |
 | `adb_commands`, `command_notes` | Every command that reaches the component, and why some of them may not work as printed. `adb_command` is the first |
-| `extras` | Only with smali: the extras the component reads, each with `name`, `type` (`String`, `int`, `Parcelable`...) and `source` (smali file and line) |
+| `extras` | Only when the input has the app's code: the extras the component reads, each with `name`, `type` (`String`, `int`, `Parcelable`...) and `source`: the smali file and line, or the DEX file, class and method (`classes2.dex:com.example.SyncService.onStartCommand`) |
 | `drozer_commands`, `poc_kotlin` | Drozer commands for the component, and the Kotlin PoC snippet. Providers have their Drozer commands in `commands[].drozer`, deep links in `deep_links[].drozer_command` |
 | `permission`, `permission_source` | The enforced permission and whether it is the component's own or inherited from `<application>` |
 | `readPermission`, `writePermission` | Providers only: `null` on one side means any app can read or write |
@@ -504,6 +509,8 @@ Changes in schema 3 (4.0.0): findings are review priorities, observations to val
 | `--fail-on critical` / `--fail-on warn` | `--fail-on review` / `--fail-on caution` (the old names still work, with a deprecation note on stderr) |
 
 For a `jq` filter, `select(.severity == "critical")` becomes `select(.review_priority == "review")`.
+
+Additions in 4.1.0, still schema 3: `input.dex`, and `extras` when scanning an APK, an `.apks` or `.xapk` bundle or an unzipped APK. The commands and PoC snippets of those inputs now send the extras, as an apktool folder's did. Extras are followed through branches, so some keys found in smali can differ from 4.0.0's.
 
 Additions in 3.0.0, still schema 2: `app_version`, `input.smali`, `permissions.requested`, and on components `extras` (with smali), `drozer_commands`, `poc_kotlin`, `commands[].drozer` and `deep_links[].drozer_command`. Nothing was renamed or removed.
 

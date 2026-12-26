@@ -13,7 +13,9 @@ The work is split in three stages so each can be used and tested on its own:
 ``analyze_manifest(path, output_path)`` runs all of it, as earlier versions did.
 """
 import argparse
+import bisect
 import datetime
+import heapq
 import html
 import io
 import json
@@ -38,7 +40,7 @@ from rich.table import Table
 from rich.text import Text
 from rich.theme import Theme
 
-__version__ = "4.0.0"
+__version__ = "4.1.0"
 
 console = Console(highlight=False)
 error_console = Console(stderr=True, highlight=False)
@@ -1630,7 +1632,7 @@ def _command_variants(comp_type, node):
 def _component_commands(comp_type, node, package_name, full_name, permission, extras=()):
     """adb commands that reach the component, one per intent filter action, and notes on when they can't work.
 
-    extras are the Intent extras the component reads (from smali): each command sends them.
+    extras are the Intent extras the component reads (from smali or DEX): each command sends them.
     """
     target = _arg(f"{package_name}/{full_name}")
     variants = _command_variants(comp_type, node)
@@ -1675,7 +1677,7 @@ def _component_commands(comp_type, node, package_name, full_name, permission, ex
 
 
 # --------------------------------------------------------------------------
-# Intent extras read in smali, Drozer commands and Kotlin proofs of concept
+# Intent extras read in smali or DEX, Drozer commands and Kotlin proofs of concept
 # --------------------------------------------------------------------------
 
 # Value type of an extra -> (am option, test value), (Drozer --extra type, test value), Kotlin test value.
@@ -1712,14 +1714,39 @@ _GETTER_TYPES = {
 }
 _INTENT_CLASSES = ('Landroid/content/Intent;', 'Landroidx/core/content/IntentCompat;')
 _BUNDLE_CLASSES = ('Landroid/os/Bundle;', 'Landroid/os/BaseBundle;', 'Landroidx/core/os/BundleCompat;')
+_GET_EXTRAS = ('Landroid/content/Intent;', 'getExtras')
 _SMALI_CONST_STRING = re.compile(r'const-string(?:/jumbo)?\s+([vp]\d+),\s*"((?:[^"\\]|\\.)*)"')
 _SMALI_INVOKE = re.compile(r'invoke-[\w-]+(?:/range)?\s+\{([^}]*)\},\s*(L[^;]+;)->([\w$]+)\(')
-_SMALI_REGISTER = re.compile(r'\b([vp])(\d+)\b')
+_SMALI_REGISTER = re.compile(r'\b[vp]\d+\b')
+_SMALI_LABEL = re.compile(r'(?<![^\s{]):[\w$]+')
 # Instructions that don't write their first register.
 _SMALI_NO_WRITE = ('invoke', 'if-', 'goto', 'return', 'throw', 'iput', 'sput', 'aput', 'check-cast', 'monitor',
-                   'packed-switch', 'sparse-switch', 'fill-array-data', 'nop', 'filled-new-array')
+                   'fill-array-data', 'nop', 'filled-new-array')
 _MAX_SMALI_SIZE = 16 << 20
 _MAX_SMALI_FILES = 256
+_MAX_VISITS = 32          # times each jump of a method is followed, on average, before giving up on it
+_MAX_KEYS = 16            # strings a register can hold at one point, one per branch leading there
+_MAX_WORK = 5_000_000     # steps to follow the code of one input: a few seconds, and far more than an app needs
+
+
+class _OutOfWork(Exception):
+    """The code takes more work to follow than any honest app's."""
+
+
+class _Budget:
+    """The work left for one input. Small crafted files can take hours: jumps, exception handlers and
+    classes that share their data make the work grow with the square of the size."""
+
+    def __init__(self, work=_MAX_WORK):
+        self.left = work
+
+    def spend(self, count):
+        self.left -= count
+        if self.left < 0:
+            raise _OutOfWork
+
+
+_OUT_OF_WORK_NOTE = "The app's code is too complex to follow completely: intent extras may be missing."
 
 
 def _smali_string(text):
@@ -1729,7 +1756,12 @@ def _smali_string(text):
         if code[0] == 'u' and len(code) == 5:
             return chr(int(code[1:], 16))
         return {'n': '\n', 't': '\t', 'r': '\r', 'b': '\b', 'f': '\f', '0': '\0'}.get(code, code)
-    return re.sub(r'\\(u[0-9a-fA-F]{4}|.)', unescape, text)
+    return _join_surrogates(re.sub(r'\\(u[0-9a-fA-F]{4}|.)', unescape, text))
+
+
+def _join_surrogates(text):
+    """text with each pair of UTF-16 surrogates as one character: smali and DEX write them apart."""
+    return text.encode('utf-16-le', 'surrogatepass').decode('utf-16-le', 'replace')
 
 
 def _smali_registers(spec):
@@ -1743,7 +1775,7 @@ def _smali_registers(spec):
 
 
 def _getter_type(owner, method, reads_extras):
-    """The value type a getter call returns if it reads an extra, else None."""
+    """The value type a getter call returns if it reads an extra, else None. reads_extras: Bundle getters count."""
     if owner in _INTENT_CLASSES:
         match = re.fullmatch(r'get(\w+)Extra', method)
     elif owner in _BUNDLE_CLASSES and reads_extras:
@@ -1753,49 +1785,141 @@ def _getter_type(owner, method, reads_extras):
     return _GETTER_TYPES.get(match.group(1)) if match else None
 
 
-def _extras_in_method(lines):
-    """(key, value type, line) for each extra a method reads with a constant key.
+def _merge_strings(known, state):
+    """The strings each register can hold where two paths meet: known itself if state adds none."""
+    merged = known
+    for register, values in state.items():
+        both = known.get(register, frozenset()) | values
+        if len(both) <= _MAX_KEYS and both != known.get(register):
+            if merged is known:
+                merged = dict(known)
+            merged[register] = both
+    return merged
 
-    Follows const-string values through registers until something else is written to them.
+
+def _extras_in_method(read, spend):
+    """(key, value type, position) for each extra a method reads with a constant key, in code order.
+
+    read(position) returns the instruction there, from smali or DEX, as (kind, operands, next
+    positions, positions of the handlers of its exceptions). Position 0 is the method's start.
+    The kinds that matter are 'const-string' (register, value), 'invoke' (registers, class, method)
+    and 'write' (register), for anything else that writes one.
+
+    Follows const-string values through registers along every path the code can take, so a key
+    set before a branch is found, and one that only another branch sets isn't mixed up with it.
     Bundle getters count only in methods that call Intent.getExtras(), so saved instance state
     isn't mistaken for extras.
+
+    spend(count) is called with the work done, and raises to stop it.
     """
-    reads_extras = any('Landroid/content/Intent;->getExtras()' in line for _, line in lines)
-    strings, found = {}, []
-    for number, line in lines:
-        match = _SMALI_CONST_STRING.match(line)
-        if match:
-            strings[match.group(1)] = _smali_string(match.group(2))
-            continue
-        match = _SMALI_INVOKE.match(line)
-        if match:
-            registers = _smali_registers(match.group(1))
-            value_type = _getter_type(match.group(2), match.group(3), reads_extras)
-            if value_type and len(registers) > 1 and registers[1] in strings:
-                found.append((strings[registers[1]], value_type, number))
-            continue
-        opcode = line.split(None, 1)[0]
-        if opcode.startswith(_SMALI_NO_WRITE):
-            continue
-        register = _SMALI_REGISTER.search(line, len(opcode))
-        if register:
-            strings.pop(register.group(), None)
-            if '-wide' in opcode:      # a wide value takes the next register too
-                strings.pop(f"{register.group(1)}{int(register.group(2)) + 1}", None)
+    code = {}                    # position -> instruction
+    states = {0: {}}             # position -> {register: strings it can hold there}
+    pending, queued = [0], {0}
+    steps = limit = 0
+    while pending and steps <= limit:
+        at = heapq.heappop(pending)
+        queued.discard(at)
+        if at not in code:
+            code[at] = read(at)
+            limit += _MAX_VISITS * (1 + len(code[at][2]) + len(code[at][3]))
+        kind, operands, following, handlers = code[at]
+        before = after = states[at]
+        spend((1 + len(following) + len(handlers)) * (1 + len(before)))
+        if kind == 'const-string':
+            after = {**before, operands[0]: frozenset(operands[1:])}
+        elif kind == 'write' and operands[0] in before:
+            after = {register: values for register, values in before.items() if register != operands[0]}
+        for state, targets in ((after, following), (before, handlers)):
+            for target in targets:
+                steps += 1
+                known = states.get(target)
+                merged = state if known is None else _merge_strings(known, state)
+                if merged is not known:
+                    states[target] = merged
+                    if target not in queued:
+                        queued.add(target)
+                        heapq.heappush(pending, target)
+
+    calls = [(at, *code[at][1]) for at in sorted(code) if code[at][0] == 'invoke']
+    reads_extras = any(call[2:] == _GET_EXTRAS for call in calls)
+    found = []
+    for at, registers, owner, method in calls:
+        value_type = _getter_type(owner, method, reads_extras)
+        if value_type and len(registers) > 1:
+            found += [(key, value_type, at) for key in sorted(states[at].get(registers[1], ()))]
     return found
 
 
-def extras_in_smali(text):
+def _smali_reader(lines, spend):
+    """The read() that _extras_in_method() needs, for the lines of a smali method, and the line
+    number of each position."""
+    code, numbers, labels, tables, catches = [], [], {}, {}, []
+    label = table = None
+    annotation = False
+    for number, line in lines:
+        if line.startswith('.annotation'):
+            annotation = True
+        elif annotation:
+            annotation = not line.startswith('.end annotation')
+        elif line.startswith(('.packed-switch', '.sparse-switch')):
+            table = tables.setdefault(label, [])
+        elif line.startswith(('.end packed-switch', '.end sparse-switch')):
+            table = None
+        elif table is not None:
+            table += _SMALI_LABEL.findall(line)
+        elif line[0] == ':':
+            label = line.split()[0]
+            labels[label] = len(code)
+        elif line.startswith('.catch') and '..' in line:
+            catches.append(_SMALI_LABEL.findall(line))     # start, end, handler
+        elif line[0] not in '.#':
+            code.append(line)
+            numbers.append(number)
+
+    def positions(names):
+        return [labels[name] for name in names if labels.get(name, len(code)) < len(code)]
+
+    ranges = [(labels.get(start, 0), labels.get(end, 0), positions(handler))
+              for start, end, *handler in catches]
+
+    def read(at):
+        spend(1 + len(ranges) // 8)
+        line = code[at]
+        opcode = line.split(None, 1)[0]
+        following = [at + 1] if at + 1 < len(code) and not opcode.startswith(('goto', 'return', 'throw')) else []
+        handlers = [target for start, end, targets in ranges if start <= at < end for target in targets]
+        match = _SMALI_CONST_STRING.match(line)
+        if match:
+            return 'const-string', (match.group(1), _smali_string(match.group(2))), following, handlers
+        match = _SMALI_INVOKE.match(line)
+        if match:
+            return 'invoke', (_smali_registers(match.group(1)), *match.group(2, 3)), following, handlers
+        if opcode.startswith(('goto', 'if-', 'packed-switch', 'sparse-switch')):
+            targets = _SMALI_LABEL.findall(line)[:1]
+            if 'switch' in opcode:
+                targets = tables.get(targets[0], []) if targets else []
+            return None, (), following + positions(targets), handlers
+        register = None if opcode.startswith(_SMALI_NO_WRITE) else _SMALI_REGISTER.search(line, len(opcode))
+        return ('write', (register.group(),), following, handlers) if register else (None, (), following, handlers)
+    return read, numbers
+
+
+def extras_in_smali(text, budget=None):
     """(key, value type, line) of each Intent extra a smali file reads with a constant key."""
+    spend = (budget or _Budget()).spend
     found, method = [], None
     for number, line in enumerate(text.splitlines(), 1):
         line = line.strip()
         if line.startswith('.method'):
             method = []
         elif line == '.end method' and method is not None:
-            found += _extras_in_method(method)
+            if any('Extra' in line for _, line in method):       # get<X>Extra() or getExtras()
+                read, numbers = _smali_reader(method, spend)
+                if numbers:            # else abstract or native
+                    found += [(key, value_type, numbers[at])
+                              for key, value_type, at in _extras_in_method(read, spend)]
             method = None
-        elif method is not None and line and line[0] not in '.:#':
+        elif method is not None and line:
             method.append((number, line))
     return found
 
@@ -1803,10 +1927,14 @@ def extras_in_smali(text):
 class SmaliIndex:
     """Finds the smali of a class (and of its inner classes) in an apktool folder's smali* folders."""
 
+    kind = 'smali'
+
     def __init__(self, folder):
         self.folder = Path(folder).resolve()
         self.dirs = sorted(d for d in self.folder.glob('smali*') if d.is_dir())
         self._cache = {}
+        self._budget = _Budget()
+        self._stopped = False
 
     def __bool__(self):
         return bool(self.dirs)
@@ -1830,6 +1958,12 @@ class SmaliIndex:
             files += sorted(parent / n for n in names if n.startswith(parts[-1] + '$') and n.endswith('.smali'))
         return files[:_MAX_SMALI_FILES]
 
+    def load(self, class_names):
+        """Nothing to do: each class has its own files, read when asked for."""
+
+    def notes(self):
+        return [_OUT_OF_WORK_NOTE] if self._stopped else []
+
     def extras(self, class_name):
         """[{name, type, source}] of the extras the class and its inner classes read, in file order."""
         if class_name not in self._cache:
@@ -1845,12 +1979,386 @@ class SmaliIndex:
                 except OSError:
                     continue
                 where = real.relative_to(self.folder).as_posix()
-                for key, value_type, line in extras_in_smali(text):
+                try:
+                    found = extras_in_smali(text, self._budget)
+                except _OutOfWork:
+                    self._stopped = True
+                    break
+                for key, value_type, line in found:
                     if (key, value_type) not in seen:
                         seen.add((key, value_type))
                         extras.append({"name": key, "type": value_type, "source": f"{where}:{line}"})
             self._cache[class_name] = extras
         return self._cache[class_name]
+
+
+# DEX files: https://source.android.com/docs/core/runtime/dex-format
+# and their instructions: https://source.android.com/docs/core/runtime/instruction-formats
+
+DEX_NAME = re.compile(r'classes([2-9]|[1-9][0-9]{1,3})?\.dex')      # classes.dex, then classes2.dex...
+_MAX_DEX_FILES = 256
+_MAX_DEX_TOTAL = 1 << 30          # bytes of DEX read from one input
+_MAX_DEX_IDS = 1 << 16            # types or methods in a DEX file: instructions refer to them with 16 bits
+_MAX_DEX_STRING = 3 * 0xffff      # bytes of a string constant: 65535 characters in Java's class files
+# Code units (2 bytes) an instruction takes, by opcode. 1 for the opcodes not listed.
+_DEX_LENGTHS = [1] * 256
+# Opcode -> bits of the register it writes: 4 or 8 in its first code unit, or 16 in the second one.
+_DEX_WRITES = {}
+
+
+def _dex_opcodes(first, last, length, writes=0):
+    for opcode in range(first, last + 1):
+        _DEX_LENGTHS[opcode] = length
+        if writes:
+            _DEX_WRITES[opcode] = writes
+
+
+for _first in (0x01, 0x04, 0x07):              # move, move-wide, move-object
+    _dex_opcodes(_first, _first, 1, 4)
+    _dex_opcodes(_first + 1, _first + 1, 2, 8)
+    _dex_opcodes(_first + 2, _first + 2, 3, 16)
+for _opcodes in (
+    (0x0a, 0x0d, 1, 8),                        # move-result*, move-exception
+    (0x12, 0x12, 1, 4), (0x13, 0x13, 2, 8), (0x14, 0x14, 3, 8), (0x15, 0x16, 2, 8),      # const*
+    (0x17, 0x17, 3, 8), (0x18, 0x18, 5, 8), (0x19, 0x19, 2, 8),                          # const-wide*
+    (0x1a, 0x1a, 2), (0x1b, 0x1b, 3),          # const-string, const-string/jumbo
+    (0x1c, 0x1c, 2, 8), (0x1f, 0x1f, 2),       # const-class, check-cast
+    (0x20, 0x20, 2, 4), (0x21, 0x21, 1, 4),    # instance-of, array-length
+    (0x22, 0x22, 2, 8), (0x23, 0x23, 2, 4),    # new-instance, new-array
+    (0x24, 0x26, 3), (0x29, 0x29, 2), (0x2a, 0x2c, 3),     # filled-new-array*, fill-array-data, goto/*, *-switch
+    (0x2d, 0x31, 2, 8), (0x32, 0x3d, 2),       # cmp*, if-*
+    (0x44, 0x4a, 2, 8), (0x4b, 0x51, 2),       # aget*, aput*
+    (0x52, 0x58, 2, 4), (0x59, 0x5f, 2),       # iget*, iput*
+    (0x60, 0x66, 2, 8), (0x67, 0x6d, 2),       # sget*, sput*
+    (0x6e, 0x72, 3), (0x74, 0x78, 3),          # invoke-*, invoke-*/range
+    (0x7b, 0x8f, 1, 4), (0x90, 0xaf, 2, 8), (0xb0, 0xcf, 1, 4),       # arithmetic
+    (0xd0, 0xd7, 2, 4), (0xd8, 0xe2, 2, 8),    # arithmetic with a literal
+    (0xfa, 0xfb, 4), (0xfc, 0xfd, 3), (0xfe, 0xff, 2, 8),  # invoke-polymorphic*, invoke-custom*, const-method-*
+):
+    _dex_opcodes(*_opcodes)
+_DEX_ENDS = {0x0e, 0x0f, 0x10, 0x11, 0x27}         # return*, throw
+
+
+def _uleb128(data, at):
+    """(value, offset after it) of an unsigned LEB128 number."""
+    value = 0
+    for shift in range(0, 35, 7):
+        byte = data[at]
+        at += 1
+        value |= (byte & 0x7f) << shift
+        if byte < 0x80:
+            return value, at
+    raise ValueError("bad LEB128 number")
+
+
+def _signed(value, bits):
+    return value - (1 << bits) if value >> (bits - 1) else value
+
+
+def _mutf8(text):
+    """text in the modified UTF-8 of DEX files, which encodes each UTF-16 surrogate on its own."""
+    units = text.encode('utf-16-le', 'surrogatepass')
+    return b''.join(chr(u).encode('utf-8', 'surrogatepass') for u, in struct.iter_unpack('<H', units))
+
+
+def _from_mutf8(data):
+    try:
+        text = data.replace(b'\xc0\x80', b'\0').decode('utf-8', 'surrogatepass')
+    except UnicodeDecodeError:
+        return data.decode('utf-8', 'replace')
+    return _join_surrogates(text)
+
+
+# Class -> {name in the file: name} of its methods that read extras. Other names aren't even decoded.
+_DEX_GETTERS = {owner: {f'get{x}Extra'.encode(): f'get{x}Extra' for x in _GETTER_TYPES} for owner in _INTENT_CLASSES}
+_DEX_GETTERS.update({owner: {f'get{x}'.encode(): f'get{x}' for x in _GETTER_TYPES} for owner in _BUNDLE_CLASSES})
+_DEX_GETTERS[_GET_EXTRAS[0]][_GET_EXTRAS[1].encode()] = _GET_EXTRAS[1]
+_MAX_GETTER_NAME = max(len(name) for names in _DEX_GETTERS.values() for name in names)
+
+
+class DexFile:
+    """The parts of a DEX file needed to find the extras its classes read.
+
+    Raises ValueError, IndexError or struct.error when the file is damaged, and _OutOfWork when
+    budget, shared by all the files of an app, runs out.
+    """
+
+    def __init__(self, data, budget=None):
+        if data[:4] != b'dex\n' or _u32(data, 40) != 0x12345678:
+            raise ValueError("not a DEX file")
+        if data[4:7] >= b'041':
+            raise ValueError("DEX containers aren't supported")
+        self.data = data
+        self._spend = (budget or _Budget()).spend
+        (self.strings, self.strings_at, types, types_at, _, _, _, _,
+         methods, methods_at, classes, classes_at) = struct.unpack_from('<12I', data, 56)
+        if max(types, methods, classes) > _MAX_DEX_IDS:
+            raise ValueError("too many types, methods or classes")
+        self.types = struct.unpack_from(f'<{types}I', data, types_at)       # string indexes, ascending
+        view = memoryview(data)
+        # Class type index -> offset of its fields and methods (0: it has none).
+        self.classes = {record[0]: record[6]
+                        for record in struct.iter_unpack('<8I', view[classes_at:classes_at + 32 * classes])}
+        self.methods_at = methods_at
+        self.getters = self._find_getters(view[methods_at:methods_at + 8 * methods])
+        self._found = {}                       # code offset -> extras: methods can share their code
+
+    def _raw_string(self, index, limit):
+        """The first bytes of a string, up to limit."""
+        if not 0 <= index < self.strings:
+            raise ValueError("bad string index")
+        _, start = _uleb128(self.data, _u32(self.data, self.strings_at + 4 * index))
+        end = self.data.find(b'\0', start, start + limit)
+        return self.data[start:start + limit if end < 0 else end]
+
+    def string(self, index):
+        raw = self._raw_string(index, _MAX_DEX_STRING + 1)
+        self._spend(1 + len(raw) // 64)
+        if len(raw) > _MAX_DEX_STRING:
+            raise ValueError("string too long")
+        return _from_mutf8(raw)
+
+    def _first_string(self, raw):
+        """Index of the first string not lower than raw. Strings are sorted, and modified UTF-8 keeps their order."""
+        low, high = 0, self.strings
+        while low < high:
+            middle = (low + high) // 2
+            if self._raw_string(middle, len(raw) + 1) < raw:
+                low = middle + 1
+            else:
+                high = middle
+        return low
+
+    def _types_between(self, first, last):
+        """Indexes of the types whose descriptors sort from first up to last, not included."""
+        return range(bisect.bisect_left(self.types, self._first_string(first)),
+                     bisect.bisect_left(self.types, self._first_string(last)))
+
+    def _type(self, descriptor):
+        raw = _mutf8(descriptor)
+        return self._types_between(raw, raw + b'\0')
+
+    def _find_getters(self, methods):
+        """{method index: (class, name)} of the Intent and Bundle methods the file calls."""
+        owners = {index: owner for owner in _DEX_GETTERS for index in self._type(owner)}
+        getters = {}
+        for index, (owner, _, name) in enumerate(struct.iter_unpack('<HHI', methods)):
+            if owner in owners:
+                name = _DEX_GETTERS[owners[owner]].get(self._raw_string(name, _MAX_GETTER_NAME + 1))
+                if name:
+                    getters[index] = (owners[owner], name)
+        return getters
+
+    def class_types(self, class_name):
+        """Type indexes of a class and its inner classes defined here, the class first."""
+        path = 'L' + class_name.replace('.', '/')
+        inner = self._types_between(_mutf8(path + '$'), _mutf8(path + '%'))
+        self._spend(40 + len(inner))
+        return [t for t in (*self._type(path + ';'), *inner) if t in self.classes][:_MAX_SMALI_FILES]
+
+    def descriptor(self, type_index):
+        return self.string(self.types[type_index])
+
+    def extras(self, type_index):
+        """(key, value type, method name) of each extra a class reads with a constant key."""
+        found = []
+        if self.getters and self.classes[type_index]:
+            for method, code in self._methods(self.classes[type_index]):
+                if code not in self._found:
+                    self._found[code] = self._extras_at(code)
+                found += [(self.string(key), value_type, method) for key, value_type, _ in self._found[code]]
+        return [(key, value_type, self.string(_u32(self.data, self.methods_at + 8 * method + 4)))
+                for key, value_type, method in found]
+
+    def _methods(self, at):
+        """(method index, code offset) of the methods with code in a class_data_item."""
+        counts = []
+        for _ in range(4):                     # static and instance fields, direct and virtual methods
+            count, at = _uleb128(self.data, at)
+            if count > 0x10000:
+                raise ValueError("bad class data")
+            counts.append(count)
+        self._spend(counts[0] + counts[1] + 5 * (counts[2] + counts[3]))       # classes can share their data
+        for _ in range(2 * (counts[0] + counts[1])):
+            _, at = _uleb128(self.data, at)
+        for count in counts[2:]:
+            method = 0
+            for _ in range(count):
+                step, at = _uleb128(self.data, at)
+                _, at = _uleb128(self.data, at)
+                code, at = _uleb128(self.data, at)
+                method += step
+                if code:
+                    yield method, code
+
+    def _extras_at(self, code_at):
+        """What _extras_in_method() finds in a code_item, with string indexes as keys."""
+        tries, size = _u16(self.data, code_at + 6), _u32(self.data, code_at + 12)
+        if code_at + 16 + 2 * size > len(self.data):       # damaged: not work to take off the budget
+            raise ValueError("bad code size")
+        self._spend(1 + tries + size // 64)
+        code = struct.unpack_from(f'<{size}H', self.data, code_at + 16)
+        if self.getters.keys().isdisjoint(code):       # calls none of them: most methods stop here
+            return []
+        starts, ranges = self._exception_handlers(code_at + 16 + 2 * (size + size % 2), tries)
+
+        def long_at(at):
+            return code[at] | code[at + 1] << 16
+
+        def jump(at):
+            """An offset of 32 bits, as in goto/32 and *-switch."""
+            return _signed(long_at(at), 32)
+
+        def read(at):
+            if not 0 <= at < size:
+                raise ValueError("jump out of the method")
+            opcode, high = code[at] & 0xff, code[at] >> 8
+            following = [] if opcode in _DEX_ENDS else [at + _DEX_LENGTHS[opcode]]
+            kind, operands = None, ()
+            if opcode in (0x1a, 0x1b):                     # const-string, const-string/jumbo
+                kind, operands = 'const-string', (high, code[at + 1] if opcode == 0x1a else long_at(at + 1))
+            elif 0x6e <= opcode <= 0x78 and code[at + 1] in self.getters:          # invoke-*
+                first = code[at + 2]
+                if opcode >= 0x74:                         # /range {vC .. vN}
+                    registers = range(first, first + high)
+                else:                                      # up to 5 registers of 4 bits
+                    registers = [first >> shift & 0xf for shift in (0, 4, 8, 12)] + [high & 0xf]
+                    registers = registers[:high >> 4]
+                kind, operands = 'invoke', (registers, *self.getters[code[at + 1]])
+            elif opcode == 0x28:                           # goto
+                following = [at + _signed(high, 8)]
+            elif opcode == 0x29:                           # goto/16
+                following = [at + _signed(code[at + 1], 16)]
+            elif opcode == 0x2a:                           # goto/32
+                following = [at + jump(at + 1)]
+            elif 0x32 <= opcode <= 0x3d:                   # if-*
+                following.append(at + _signed(code[at + 1], 16))
+            elif opcode in (0x2b, 0x2c):                   # packed-switch (one key), sparse-switch (a key per target)
+                table = at + jump(at + 1)
+                if table < 0:
+                    raise ValueError("bad switch table")
+                count = code[table + 1]
+                self._spend(count)
+                targets = table + (4 if opcode == 0x2b else 2 + 2 * count)
+                following += [at + jump(targets + 2 * i) for i in range(count)]
+            elif opcode in _DEX_WRITES:
+                bits = _DEX_WRITES[opcode]
+                kind, operands = 'write', (code[at + 1] if bits == 16 else high if bits == 8 else high & 0xf,)
+            block = bisect.bisect_right(starts, at) - 1
+            handlers = ranges[block][1] if block >= 0 and at < ranges[block][0] else []
+            return kind, operands, following, handlers
+
+        return _extras_in_method(read, self._spend)
+
+    def _exception_handlers(self, at, tries):
+        """The starts of the try blocks, in order, and the (end, handler positions) of each."""
+        lists_at = at + 8 * tries
+        starts, ranges, lists = [], [], {}
+        for start, count, offset in struct.iter_unpack('<IHH', self.data[at:lists_at]):
+            if offset not in lists:            # blocks can share their handlers
+                lists[offset] = self._handler_list(lists_at + offset)
+            starts.append(start)
+            ranges.append((start + count, lists[offset]))
+        return starts, ranges
+
+    def _handler_list(self, at):
+        size, pos = _uleb128(self.data, at)
+        size = _signed(size, 7 * (pos - at))   # it's a signed LEB128 number
+        if abs(size) > len(self.data):
+            raise ValueError("bad exception handlers")
+        self._spend(abs(size))
+        targets = []
+        for _ in range(abs(size)):
+            _, pos = _uleb128(self.data, pos)              # the exception's type
+            target, pos = _uleb128(self.data, pos)
+            targets.append(target)
+        if size <= 0:                          # and one for any other exception
+            targets.append(_uleb128(self.data, pos)[0])
+        return targets
+
+
+_DEX_ERRORS = (ValueError, IndexError, struct.error)
+
+
+class DexIndex:
+    """Finds the extras classes read in the classes*.dex files of an APK (or of an unzipped one).
+
+    load() reads the files one by one, so that only one is in memory at a time.
+    """
+
+    kind = 'dex'
+
+    def __init__(self, names, read_file):
+        """names: the files next to the manifest; read_file(name) returns the bytes of one."""
+        numbers = {name: int(match.group(1) or 1) for name in names if (match := DEX_NAME.fullmatch(name))}
+        self.files = sorted(numbers, key=numbers.get)
+        self.read_file = read_file
+        self.unreadable, self.damaged, self.skipped = [], [], []
+        self._extras = {}
+        self._budget = _Budget()
+        self._stopped = False
+
+    def __bool__(self):
+        """Whether there's a DEX file that can be read (as far as known before load())."""
+        return len(self.unreadable) + len(self.skipped) < len(self.files)
+
+    def load(self, class_names):
+        """Read the extras of these classes from every DEX file."""
+        self._extras = {name: [] for name in class_names}
+        if not self._extras:
+            return
+        try:
+            self._load()
+        except _OutOfWork:
+            self._stopped = True
+
+    def _load(self):
+        defined = set()      # classes already read: Android uses the first definition
+        total = 0
+        for number, file in enumerate(self.files):
+            if number >= _MAX_DEX_FILES or total >= _MAX_DEX_TOTAL:
+                self.skipped = self.files[number:]
+                break
+            try:
+                data = self.read_file(file) or b''
+                total += len(data)
+                dex = DexFile(data, self._budget)
+            except (*_DEX_ERRORS, ManifestError, OSError):
+                self.unreadable.append(file)
+                continue
+            here = set()
+            for class_name, extras in self._extras.items():
+                try:
+                    self._read(file, dex, class_name, extras, defined, here)
+                except _DEX_ERRORS:
+                    if file not in self.damaged:
+                        self.damaged.append(file)
+            defined |= here
+
+    @staticmethod
+    def _read(file, dex, class_name, extras, defined, here):
+        seen = {(e["name"], e["type"]) for e in extras}
+        for type_index in dex.class_types(class_name):
+            descriptor = dex.descriptor(type_index)
+            if descriptor in defined:
+                continue
+            here.add(descriptor)
+            for key, value_type, method in dex.extras(type_index):
+                if (key, value_type) not in seen:
+                    seen.add((key, value_type))
+                    where = f"{file}:{descriptor[1:-1].replace('/', '.')}.{method}"
+                    extras.append({"name": key, "type": value_type, "source": where})
+
+    def extras(self, class_name):
+        """[{name, type, source}] of the extras the class and its inner classes read, in file order."""
+        return self._extras[class_name]
+
+    def notes(self):
+        problems = ((self.unreadable, "couldn't be read"), (self.damaged, "has damaged code"),
+                    (self.skipped, "wasn't read (too much code)"))
+        notes = [f"{', '.join(files[:3])}{f' and {len(files) - 3} more' if len(files) > 3 else ''} {problem}: "
+                 "intent extras may be missing." for files, problem in problems if files]
+        return notes + ([_OUT_OF_WORK_NOTE] if self._stopped else [])
 
 
 def _dz(value):
@@ -1900,7 +2408,14 @@ def _kt(value):
     """A Kotlin string literal."""
     escaped = (value.replace('\\', '\\\\').replace('"', '\\"').replace('$', '\\$')
                .replace('\n', '\\n').replace('\r', '\\r').replace('\t', '\\t'))
+    escaped = re.sub(r'[\x00-\x1f\x7f-\x9f]', lambda c: f'\\u{ord(c.group()):04x}', escaped)
     return f'"{escaped}"'
+
+
+def _visible(text):
+    """text for a terminal, with control characters escaped: a name from a crafted app could hold
+    escape sequences that change what the terminal shows."""
+    return re.sub(r'[\x00-\x1f\x7f-\x9f]', lambda c: f'\\x{ord(c.group()):02x}', text)
 
 
 def _comment(text):
@@ -2048,7 +2563,7 @@ def _component_entry(comp_type, node, full_name, permission, permission_source, 
         "adb_commands": commands,
         "command_notes": notes,
     }
-    if extras is not None:      # None: no smali to read them from
+    if extras is not None:      # None: no smali or DEX to read them from
         entry["extras"] = extras
     entry["drozer_commands"] = _drozer_component_commands(comp_type, variants, package_name, full_name, extras or ())
     entry["poc_kotlin"] = _poc_component(comp_type, package_name, full_name, variants, extras or (),
@@ -2128,25 +2643,30 @@ def is_sdk_component(name, package_name, prefixes=SDK_PREFIXES):
     return name.startswith(tuple(prefixes)) and not name.startswith(package_name + '.')
 
 
-def _attack_surface(app_tag, package_name, sdk, lines, info, smali=None):
+def _code_class(comp_type, node, full_name, package_name):
+    """The class a component runs: an alias runs its target activity's."""
+    if comp_type == 'activity-alias' and get_attr(node, 'targetActivity'):
+        return resolve_class_name(get_attr(node, 'targetActivity'), package_name)
+    return full_name
+
+
+def _attack_surface(app_tag, package_name, sdk, lines, info, code=None):
+    """An entry per exported component. code is the SmaliIndex or DexIndex to read their extras from, if any."""
     surface = []
     if app_tag is None:
         return surface
     app_permission = get_attr(app_tag, 'permission')
-    for comp_type, node, full_name in _all_components(app_tag, package_name):
-        reason = exported_reason(comp_type, node, sdk)
-        if reason is None:
-            continue
-
+    exported = [(reason, *component) for component in _all_components(app_tag, package_name)
+                if (reason := exported_reason(*component[:2], sdk)) is not None]
+    if code:
+        code.load(_dedupe(_code_class(*component, package_name) for _, *component in exported
+                          if component[0] != 'provider'))
+    for reason, comp_type, node, full_name in exported:
         permission, permission_source = effective_permission(node, app_permission)
         if comp_type == 'provider':
             entry = _provider_entry(node, full_name, permission, permission_source, package_name, info)
         else:
-            # An alias runs its target activity's code.
-            code = full_name
-            if comp_type == 'activity-alias' and get_attr(node, 'targetActivity'):
-                code = resolve_class_name(get_attr(node, 'targetActivity'), package_name)
-            extras = smali.extras(code) if smali else None
+            extras = code.extras(_code_class(comp_type, node, full_name, package_name)) if code else None
             entry = _component_entry(comp_type, node, full_name, permission, permission_source, package_name,
                                      extras, info)
 
@@ -2638,10 +3158,10 @@ class _TableResources:
 class Source:
     """A manifest ready for analysis: its root element, line numbers, and the resources it points to."""
 
-    def __init__(self, root, lines, path, kind, resources=None, apktool_yml=None, notes=(), closer=None, smali=None):
+    def __init__(self, root, lines, path, kind, resources=None, apktool_yml=None, notes=(), closer=None, code=None):
         self.root, self.lines, self.path, self.kind = root, lines, path, kind
         self.resources, self.apktool_yml, self.notes = resources, apktool_yml, list(notes)
-        self.smali = smali
+        self.code = code          # SmaliIndex or DexIndex
         self._closer = closer
 
     def close(self):
@@ -2786,7 +3306,7 @@ def _load_apk(fp, entries, where, kind, closer):
     root, lines = _parse_bytes(data, f"{where}!/AndroidManifest.xml", table.name if table else None,
                                binary=not data.lstrip()[:1] == b'<')
     resources = _TableResources(table, read_file, lambda path: f"{where}!/{path}") if table else None
-    return Source(root, lines, where, kind, resources, notes=notes, closer=closer)
+    return Source(root, lines, where, kind, resources, notes=notes, closer=closer, code=DexIndex(entries, read_file))
 
 
 def _load_archive(path):
@@ -2847,9 +3367,11 @@ def _load_file(manifest_path, data):
         kind = 'binary-xml'
     else:
         kind = 'apktool' if apktool_yml.is_file() else 'xml'
-    smali = None if binary else SmaliIndex(folder)
+    code = None if binary else SmaliIndex(folder)
+    if not code:         # an unzipped APK, or apktool -s, which leaves the DEX files as they are
+        code = DexIndex([f.name for f in folder.glob('classes*.dex')], _folder_file_reader(folder))
     return Source(root, lines, str(manifest_path), kind, resources,
-                  apktool_yml=None if binary else apktool_yml, notes=notes, smali=smali or None)
+                  apktool_yml=None if binary else apktool_yml, notes=notes, code=code)
 
 
 def load_manifest(path):
@@ -2923,7 +3445,7 @@ def _analyze_source(source, manifest_path, min_sdk, target_sdk, *, types, only_u
     declared, trees, declared_list = _declared_permissions(root, lines)
     info = _permission_lookup(declared, trees)
 
-    surface = _attack_surface(app_tag, package_name, sdk, lines, info, source.smali)
+    surface = _attack_surface(app_tag, package_name, sdk, lines, info, source.code)
     surface, hidden = _filter_surface(surface, types, only_unprotected, exclude_prefixes, include_sdk)
     surface.sort(key=_priority_rank)
 
@@ -2948,7 +3470,8 @@ def _analyze_source(source, manifest_path, min_sdk, target_sdk, *, types, only_u
         "tool": {"name": "AndroidManifestExplorer", "version": __version__},
         "package": package_name,
         "app_version": _app_version(root, source.apktool_yml),
-        "input": {"kind": source.kind, "resources": resources is not None, "smali": source.smali is not None},
+        "input": {"kind": source.kind, "resources": resources is not None,
+                  **{kind: bool(source.code) and source.code.kind == kind for kind in ('smali', 'dex')}},
         "sdk": sdk,
         "app_flags": flags,
         "dangerous_permissions": dangerous,
@@ -2966,7 +3489,7 @@ def _analyze_source(source, manifest_path, min_sdk, target_sdk, *, types, only_u
         # The file the findings' lines refer to (the manifest itself for a folder), and what to show.
         "_manifest_path": source.path if '!/' not in source.path else str(manifest_path),
         "_source": source.path,
-        "_notes": source.notes,
+        "_notes": source.notes + source.code.notes(),
         "_providers_unknown_export": _providers_with_unknown_export(app_tag, sdk),
     }
 
@@ -3619,18 +4142,18 @@ def _append_default_warning(lines, deep_link):
 
 
 def _append_command(lines, command, label=None, indent="  "):
-    lines.append(f"{indent}$ " + command + ("  " if label else "\n"), style="dim cyan")
+    lines.append(f"{indent}$ " + _visible(command) + ("  " if label else "\n"), style="dim cyan")
     if label:
         lines.append(f"[{label}]\n", style="dim yellow")
 
 
 def _append_drozer(lines, command, indent="  "):
-    lines.append(f"{indent}dz> " + command + "\n", style="dim magenta")
+    lines.append(f"{indent}dz> " + _visible(command) + "\n", style="dim magenta")
 
 
 def _append_extras(lines, extras):
     if extras:
-        shown = ", ".join(f"{e['name']} ({e['type']})" for e in extras)
+        shown = ", ".join(f"{_visible(e['name'])} ({e['type']})" for e in extras)
         lines.append("  Extras      : ", style="dim")
         lines.append(shown + "\n", style="cyan")
 
@@ -3805,8 +4328,7 @@ def _render(result, console, output_path, show):
     source_line = ""
     if kind != 'xml':
         parts = ["with resources" if source.get("resources") else "no resources"]
-        if source.get("smali"):
-            parts.append("smali")
+        parts += [name for key, name in (("smali", "smali"), ("dex", "DEX")) if source.get(key)]
         source_line = (f"\n[bold white]Input  :[/bold white] {escape(SOURCE_KINDS.get(kind, kind))} "
                        f"[dim]({', '.join(parts)})[/dim]")
     version = _version_text(result.get("app_version"))

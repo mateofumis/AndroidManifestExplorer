@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8" standalone="no"?>
-<!-- Issue #13: intent extras read in smali (smali*/ next to the manifest, as apktool writes them). -->
+<!-- Issue #13: intent extras read in smali (smali*/ next to the manifest, as apktool writes them) or in DEX (../extras.apk). -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.example.extras">
     <uses-permission android:name="com.example.extras.SYNC"/>
     <application>
@@ -12,6 +12,7 @@
         <activity android:exported="true" android:name=".StateActivity"/>
         <receiver android:exported="true" android:name=".CommandReceiver"/>
         <service android:exported="true" android:name=".SyncService" android:permission="com.example.extras.SYNC"/>
+        <activity android:exported="true" android:name=".BranchActivity"/>
         <activity android:exported="true" android:name=".NoSmaliActivity"/>
     </application>
 </manifest>
