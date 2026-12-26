@@ -39,6 +39,8 @@ jobs:
           ! grep -q security-severity /tmp/out.sarif
           AndroidManifestExplorer tests/fixtures/checks.apk -d tests/fixtures/checks -q -o /tmp/inputs.json
           python -c "import json; assert [r['input']['kind'] for r in json.load(open('/tmp/inputs.json'))] == ['apktool', 'apk']"
+          AndroidManifestExplorer -f tests/fixtures/extras.apk -q -o /tmp/extras.json
+          python -c "import json; r = json.load(open('/tmp/extras.json')); assert r['input']['dex'] and any(e.get('extras') for e in r['attack_surface'])"
           AndroidManifestExplorer --diff tests/fixtures/diff/old.xml tests/fixtures/diff/new.xml -q -o /tmp/diff.json
           python -c "import json; assert json.load(open('/tmp/diff.json'))['summary']['components_added'] == 1"
           set +e
